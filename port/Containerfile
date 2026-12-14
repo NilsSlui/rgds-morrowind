@@ -1,0 +1,45 @@
+# Build environment for the Morrowind (OpenMW + GL4ES) RG DS+ port.
+# Matches the device architecture (aarch64). Ubuntu 24.04 is used because
+# OpenMW 0.51 needs GCC 13+ for <format>; its glibc (2.39) is older than the
+# device's (2.41), and its libstdc++ is new enough for the device as well.
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        ninja-build \
+        git \
+        ca-certificates \
+        pkg-config \
+        python3 \
+        libsdl2-dev \
+        libopenal-dev \
+        libboost-iostreams-dev \
+        libboost-program-options-dev \
+        libcollada-dom-dev \
+        libboost-filesystem-dev \
+        libbullet-dev \
+        libluajit-5.1-dev \
+        libavcodec-dev \
+        libavformat-dev \
+        libavutil-dev \
+        libswscale-dev \
+        libswresample-dev \
+        zlib1g-dev \
+        liblz4-dev \
+        libyaml-cpp-dev \
+        libicu-dev \
+        libsqlite3-dev \
+        libpng-dev \
+        libjpeg-dev \
+        libfreetype6-dev \
+        libgl-dev \
+        file \
+    && rm -rf /var/lib/apt/lists/*
+
+# Builds run as the host user so files in the mounted workspace stay editable.
+USER 501:20
+ENV HOME=/tmp
+WORKDIR /src

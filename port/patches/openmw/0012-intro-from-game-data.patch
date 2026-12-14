@@ -1,0 +1,26 @@
+diff --git a/files/openmw.cfg b/files/openmw.cfg
+index c059e14..50e58f0 100644
+--- a/files/openmw.cfg
++++ b/files/openmw.cfg
+@@ -202,7 +202,7 @@ fallback=Blood_Texture_Name_2,Metal Sparks (Gold)
+ # movies
+ fallback=Movies_Project_Logo,openmw_project_logo.webm
+ fallback=Movies_Game_Logo,openmw_example_suite_logo.webm
+-fallback=Movies_New_Game,new_game.webm
++fallback=Movies_New_Game,mw_intro.bik
+ fallback=Movies_Loading,loading.webm
+ fallback=Movies_Options_Menu,options_menu.webm
+ 
+diff --git a/files/openmw.cfg.local b/files/openmw.cfg.local
+index b79b334..39be8b7 100644
+--- a/files/openmw.cfg.local
++++ b/files/openmw.cfg.local
+@@ -202,7 +202,7 @@ fallback=Blood_Texture_Name_2,Metal Sparks (Gold)
+ # movies
+ fallback=Movies_Project_Logo,openmw_project_logo.webm
+ fallback=Movies_Game_Logo,openmw_example_suite_logo.webm
+-fallback=Movies_New_Game,new_game.webm
++fallback=Movies_New_Game,mw_intro.bik
+ fallback=Movies_Loading,loading.webm
+ fallback=Movies_Options_Menu,options_menu.webm
+ 

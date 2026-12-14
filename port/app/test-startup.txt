@@ -1,0 +1,8 @@
+# Test-only startup console script: bypass the vanilla chargen flow and put
+# the player directly in the opening interior.
+Set CharGenState to -1
+StopScript "CharGen"
+StopScript "CharGenRace"
+StopScript "CharGenClass"
+StopScript "CharGenBirthsign"
+coc "Seyda Neen, Census and Excise Office"

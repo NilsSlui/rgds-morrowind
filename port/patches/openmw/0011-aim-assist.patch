@@ -1,0 +1,91 @@
+diff --git a/apps/openmw/mwworld/worldimp.cpp b/apps/openmw/mwworld/worldimp.cpp
+index c6cb28a..3020293 100644
+--- a/apps/openmw/mwworld/worldimp.cpp
++++ b/apps/openmw/mwworld/worldimp.cpp
+@@ -1,5 +1,7 @@
+ #include "worldimp.hpp"
+ 
++#include <cstdlib>
++
+ #include <charconv>
+ #include <vector>
+ 
+@@ -1719,6 +1721,78 @@ namespace MWWorld
+         focusObject = rayToObject.mHitObject;
+         if (focusObject.isEmpty() && rayToObject.mHitRefnum.isSet())
+             focusObject = MWBase::Environment::get().getWorldModel()->getPtr(rayToObject.mHitRefnum);
++
++        // RG DS: aim assist. With the digital look pad, small items (a dagger on a table) are hard
++        // to put exactly under the crosshair. When the crosshair is not on anything that can be
++        // used (a table, the floor, nothing in reach), also try four rays ~12 pixels around it.
++        // OPENMW_AIM_ASSIST=0 turns this off.
++        if (!MWBase::Environment::get().getWindowManager()->isGuiMode())
++        {
++            static const bool sAimAssist = [] {
++                const char* e = std::getenv("OPENMW_AIM_ASSIST");
++                return e == nullptr || e[0] != '0';
++            }();
++            const auto hasName = [](const MWWorld::Ptr& ptr) {
++                return !ptr.isEmpty() && !ptr.getClass().getName(ptr).empty();
++            };
++            // Only once the view has been still for a few frames (you stop to aim): costs
++            // nothing while moving or turning, and a single search per resting pose.
++            static ESM::RefNum sAssistRef; // what the extra rays found (looked up anew: no stale Ptr)
++            static MWRender::RenderingManager::RayResult sAssistRay;
++            static osg::Vec3d sPos;
++            static float sYaw = 0.f, sPitch = 0.f;
++            static int sStillFrames = 0;
++            static bool sSearched = false;
++            const MWRender::Camera* camera = mRendering->getCamera();
++            const bool moved = (camera->getPosition() - sPos).length2() > 1.0
++                || std::abs(camera->getYaw() - sYaw) > 1e-3f || std::abs(camera->getPitch() - sPitch) > 1e-3f;
++            sPos = camera->getPosition();
++            sYaw = camera->getYaw();
++            sPitch = camera->getPitch();
++            if (moved)
++            {
++                sStillFrames = 0;
++                sSearched = false;
++                sAssistRef = {};
++            }
++            else if (sStillFrames < 1000)
++                ++sStillFrames;
++            if (sAimAssist && !hasName(focusObject))
++            {
++                if (!sSearched && sStillFrames >= 3)
++                {
++                    sSearched = true;
++                    sAssistRef = {};
++                    constexpr float offsets[4][2] = { { 0.f, 0.016f }, { 0.f, -0.016f }, { -0.012f, 0.f },
++                        { 0.012f, 0.f } };
++                    for (const auto& o : offsets)
++                    {
++                        MWRender::RenderingManager::RayResult r = mRendering->castCameraToViewportRay(
++                            0.5f + o[0], 0.5f + o[1], maxDistance, ignorePlayer);
++                        MWWorld::Ptr hit = r.mHitObject;
++                        if (hit.isEmpty() && r.mHitRefnum.isSet())
++                            hit = MWBase::Environment::get().getWorldModel()->getPtr(r.mHitRefnum);
++                        if (r.mHit && hasName(hit) && hit.getCellRef().getRefNum().isSet())
++                        {
++                            sAssistRef = hit.getCellRef().getRefNum();
++                            sAssistRay = r;
++                            break;
++                        }
++                    }
++                }
++                if (sAssistRef.isSet())
++                {
++                    MWWorld::Ptr hit = MWBase::Environment::get().getWorldModel()->getPtr(sAssistRef);
++                    if (hasName(hit) && hit.getRefData().isEnabled() && hit.getCellRef().getCount() > 0)
++                    {
++                        rayToObject = sAssistRay;
++                        rayToObject.mHitObject = hit;
++                        focusObject = hit;
++                    }
++                }
++            }
++        }
++
+         if (rayToObject.mHit)
+             mDistanceToFocusObject = (rayToObject.mRatio * maxDistance) - camDist;
+         else

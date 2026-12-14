@@ -1,0 +1,497 @@
+diff --git a/include/osg/BufferObject b/include/osg/BufferObject
+index d0488d5..0c9e759 100644
+--- a/include/osg/BufferObject
++++ b/include/osg/BufferObject
+@@ -395,6 +395,11 @@ class OSG_EXPORT GLBufferObjectManager : public GraphicsObjectManager
+         unsigned int            _currGLBufferObjectPoolSize;
+         unsigned int            _maxGLBufferObjectPoolSize;
+         GLBufferObjectSetMap    _glBufferObjectSetMap;
++    public:
++        /** rgds: set by GLBufferObjectSet::orphan(), so flushDeletedGLObjects() can skip
++          * walking every set (one per buffer size) when nothing was orphaned. */
++        OpenThreads::Atomic     _pendingOrphans;
++    protected:
+ 
+         unsigned int            _frameNumber;
+ 
+diff --git a/include/osg/Program b/include/osg/Program
+index e9e2682..f717c18 100644
+--- a/include/osg/Program
++++ b/include/osg/Program
+@@ -295,30 +295,30 @@ class OSG_EXPORT Program : public osg::StateAttribute
+ 
+                 void resetAppliedUniforms() const
+                 {
+-                    _lastAppliedUniformList.clear();
++                    for (UniformSlot& slot : _uniformSlots)
++                    {
++                        slot.lastApplied = 0;
++                        slot.modifiedCount = 0;
++                    }
++                    ++_applyCount;
+                 }
+ 
+ 
+                 inline void apply(const Uniform& uniform) const
+                 {
+-                    GLint location = getUniformLocation(uniform.getNameID());
+-                    if (location>=0)
++                    // rgds: flat per-name-ID slots instead of two std::map lookups per call
++                    // (uniform name IDs are small consecutive integers).
++                    const unsigned int id = uniform.getNameID();
++                    if (id >= _uniformSlots.size()) return;
++                    UniformSlot& slot = _uniformSlots[id];
++                    if (slot.location < 0) return;
++                    const unsigned int modifiedCount = uniform.getModifiedCount();
++                    if (slot.lastApplied.get() != &uniform || slot.modifiedCount != modifiedCount)
+                     {
+-                        const Uniform* lastAppliedUniform = _lastAppliedUniformList[location].first.get();
+-                        if (lastAppliedUniform != &uniform)
+-                        {
+-                            // new attribute
+-                            uniform.apply(_extensions.get(),location);
+-                            _lastAppliedUniformList[location].first = &uniform;
+-                            _lastAppliedUniformList[location].second = uniform.getModifiedCount();
+-                        }
+-                        else if (_lastAppliedUniformList[location].second != uniform.getModifiedCount())
+-                        {
+-                            // existing attribute has been modified
+-                            uniform.apply(_extensions.get(),location);
+-                            _lastAppliedUniformList[location].first = &uniform;
+-                            _lastAppliedUniformList[location].second = uniform.getModifiedCount();
+-                        }
++                        ++_applyCount;
++                        uniform.apply(_extensions.get(), slot.location);
++                        slot.lastApplied = &uniform;
++                        slot.modifiedCount = modifiedCount;
+                     }
+                 }
+ 
+@@ -380,9 +380,37 @@ class OSG_EXPORT Program : public osg::StateAttribute
+                 ActiveVarInfoMap _attribInfoMap;
+                 UniformBlockMap _uniformBlockMap;
+ 
+-                typedef std::pair<osg::ref_ptr<const osg::Uniform>, unsigned int> UniformModifiedCountPair;
+-                typedef std::map<unsigned int, UniformModifiedCountPair> LastAppliedUniformList;
+-                mutable LastAppliedUniformList _lastAppliedUniformList;
++                struct UniformSlot
++                {
++                    UniformSlot() : location(-1), modifiedCount(0) {}
++                    GLint location;
++                    osg::ref_ptr<const osg::Uniform> lastApplied;
++                    unsigned int modifiedCount;
++                };
++                /** indexed by Uniform name ID; built from _uniformInfoMap when linking */
++                mutable std::vector<UniformSlot> _uniformSlots;
++
++            public:
++                /** rgds: bumped whenever a uniform is actually applied to this program or the
++                  * applied state is reset; with the snapshot below osg::State skips a whole
++                  * uniform pass when nothing can have changed since the last one. */
++                mutable unsigned int _applyCount;
++                struct UniformPassCache
++                {
++                    enum { MaxIncoming = 16 };
++                    UniformPassCache() : valid(false), applyCount(0), frameNumber(0), threadModifiedCount(0), logSeq(0), numIncoming(0) {}
++                    bool valid;
++                    unsigned int applyCount;
++                    unsigned int frameNumber;
++                    unsigned int threadModifiedCount;
++                    unsigned int logSeq;
++                    unsigned int numIncoming;
++                    unsigned int incomingIDs[MaxIncoming];
++                    const Uniform* incoming[MaxIncoming];
++                    unsigned int incomingValues[MaxIncoming];
++                };
++                mutable UniformPassCache _passCache;
++            protected:
+ 
+                 typedef std::vector< ref_ptr<Shader> > ShaderList;
+                 ShaderList _shadersToDetach;
+diff --git a/include/osg/State b/include/osg/State
+index b74fcbb..c38eb31 100644
+--- a/include/osg/State
++++ b/include/osg/State
+@@ -34,6 +34,7 @@
+ 
+ #include <iosfwd>
+ #include <vector>
++#include <algorithm>
+ #include <map>
+ #include <set>
+ #include <string>
+@@ -1021,11 +1022,13 @@ class OSG_EXPORT State : public Referenced
+             typedef std::pair<const Uniform*,StateAttribute::OverrideValue>         UniformPair;
+             typedef std::vector<UniformPair>                                        UniformVec;
+ 
+-            UniformStack() {}
++            UniformStack() : activeIndex(-1), nameID(0) {}
+ 
+             void print(std::ostream& fout) const;
+ 
+             UniformVec              uniformVec;
++            int                     activeIndex;   // rgds: index in State::_activeUniformStacks, -1 if empty
++            unsigned int            nameID;        // rgds: Uniform name ID of this stack
+         };
+ 
+         struct DefineStack
+@@ -1287,6 +1290,40 @@ class OSG_EXPORT State : public Referenced
+         ModeMap                                                         _modeMap;
+         AttributeMap                                                    _attributeMap;
+         UniformMap                                                      _uniformMap;
++        /** rgds: the stacks of _uniformMap that are not empty, so applying uniforms per
++          * draw doesn't walk every uniform name ever seen. */
++        std::vector<UniformStack*>                                      _activeUniformStacks;
++        /** rgds: stacks whose top changed, in order; a program that already had a full
++          * pass in this frame only re-applies the stacks logged since its last pass. */
++        std::vector<UniformStack*>                                      _topChangeLog;
++        unsigned int                                                    _topChangeBase;
++        unsigned int                                                    _uniformLogFrame;
++        unsigned int                                                    _uniformPassSkips;
++        unsigned int                                                    _uniformPassRuns;
++        inline void logTopChange(UniformStack& us) { _topChangeLog.push_back(&us); }
++        inline void truncateTopChangeLog() { _topChangeBase += static_cast<unsigned int>(_topChangeLog.size()) + 1; _topChangeLog.clear(); }
++        inline void applyActiveUniforms(const Program::PerContextProgram* pcp, unsigned int n, const Uniform* const* incoming, const unsigned int* values);
++        /** rgds: every uniform stack by Uniform name ID (map nodes never move) */
++        std::vector<UniformStack*>                                      _uniformStackByID;
++        /** rgds: why incremental uniform passes were not possible (OSG_UNIFORM_STATS) */
++        static unsigned int s_uniformPassMiss[4];
++        inline void uniformStackBecameActive(UniformStack& us, const Uniform* uniform)
++        {
++            us.nameID = uniform->getNameID();
++            if (us.nameID >= _uniformStackByID.size()) _uniformStackByID.resize(us.nameID + 1, 0);
++            _uniformStackByID[us.nameID] = &us;
++            us.activeIndex = static_cast<int>(_activeUniformStacks.size());
++            _activeUniformStacks.push_back(&us);
++        }
++        inline void uniformStackBecameEmpty(UniformStack& us)
++        {
++            if (us.activeIndex < 0) return;
++            UniformStack* last = _activeUniformStacks.back();
++            _activeUniformStacks[us.activeIndex] = last;
++            last->activeIndex = us.activeIndex;
++            _activeUniformStacks.pop_back();
++            us.activeIndex = -1;
++        }
+         DefineMap                                                       _defineMap;
+ 
+         TextureModeMapList                                              _textureModeMapList;
+@@ -1482,6 +1519,8 @@ inline void State::pushUniformList(UniformMap& uniformMap,const StateSet::Unifor
+             // first pair so simply push incoming pair to back.
+             us.uniformVec.push_back(
+                 UniformStack::UniformPair(aitr->second.first.get(),aitr->second.second));
++            if (&uniformMap == &_uniformMap) uniformStackBecameActive(us, aitr->second.first.get());
++            logTopChange(us);
+         }
+         else if ((us.uniformVec.back().second & StateAttribute::OVERRIDE) && !(aitr->second.second & StateAttribute::PROTECTED)) // check the existing override flag
+         {
+@@ -1491,8 +1530,9 @@ inline void State::pushUniformList(UniformMap& uniformMap,const StateSet::Unifor
+         else
+         {
+             // no override on so simply push incoming pair to back.
+-            us.uniformVec.push_back(
+-                UniformStack::UniformPair(aitr->second.first.get(),aitr->second.second));
++            const UniformStack::UniformPair pair(aitr->second.first.get(),aitr->second.second);
++            if (us.uniformVec.back() != pair) logTopChange(us);
++            us.uniformVec.push_back(pair);
+         }
+     }
+ }
+@@ -1577,7 +1617,10 @@ inline void State::popUniformList(UniformMap& uniformMap,const StateSet::Uniform
+         UniformStack& us = uniformMap[aitr->first];
+         if (!us.uniformVec.empty())
+         {
++            const UniformStack::UniformPair popped = us.uniformVec.back();
+             us.uniformVec.pop_back();
++            if (us.uniformVec.empty()) { if (&uniformMap == &_uniformMap) uniformStackBecameEmpty(us); logTopChange(us); }
++            else if (us.uniformVec.back() != popped) logTopChange(us);
+         }
+     }
+ }
+@@ -2084,10 +2127,122 @@ inline void State::applyAttributeListOnTexUnit(unsigned int unit,AttributeMap& a
+ 
+ }
+ 
++inline void State::applyActiveUniforms(const Program::PerContextProgram* pcp, unsigned int n, const Uniform* const* incoming, const unsigned int* values)
++{
++    // rgds: same result as OSG's merge of the uniform stacks with the incoming list
++    // (incoming wins unless the stack top has OVERRIDE and the incoming one isn't
++    // PROTECTED), but only over non-empty stacks, and incrementally when possible.
++    const unsigned int frame = _frameStamp.valid() ? _frameStamp->getFrameNumber() : 0;
++    if (frame != _uniformLogFrame || _topChangeLog.size() > 4096)
++    {
++        truncateTopChangeLog();
++        _uniformLogFrame = frame;
++    }
++    unsigned int ids[16];
++    for (unsigned int j = 0; j < n; ++j) ids[j] = incoming[j]->getNameID();
++
++    Program::PerContextProgram::UniformPassCache& c = pcp->_passCache;
++    int miss = !c.valid || c.frameNumber != frame ? 0
++        : c.applyCount != pcp->_applyCount ? 1
++        : c.threadModifiedCount != Uniform::s_threadModifiedCount ? 2
++        : c.logSeq < _topChangeBase ? 3 : -1;
++    if (miss >= 0) ++s_uniformPassMiss[miss];
++
++    if (miss < 0)
++    {
++        ++_uniformPassSkips;
++        // resolve one name the same way the full merge does
++        #define RGDS_APPLY_RESOLVED(ID, STACK) \
++        { \
++            const UniformStack* rs = (STACK); \
++            unsigned int j = 0; \
++            while (j < n && ids[j] != (ID)) ++j; \
++            const bool hasTop = rs && !rs->uniformVec.empty(); \
++            if (j < n) \
++            { \
++                if (hasTop && (rs->uniformVec.back().second & StateAttribute::OVERRIDE) && !(values[j] & StateAttribute::PROTECTED)) \
++                    pcp->apply(*rs->uniformVec.back().first); \
++                else \
++                    pcp->apply(*incoming[j]); \
++            } \
++            else if (hasTop) \
++                pcp->apply(*rs->uniformVec.back().first); \
++        }
++        // 1. stacks whose top changed since this program's last pass
++        for (size_t i = c.logSeq - _topChangeBase; i < _topChangeLog.size(); ++i)
++            RGDS_APPLY_RESOLVED(_topChangeLog[i]->nameID, _topChangeLog[i])
++        // 2. the incoming list changed: names that left it fall back to their stack,
++        //    names in it (new or not) are resolved again (cheap when already applied)
++        const bool sameIncoming = c.numIncoming == n && std::equal(incoming, incoming + n, c.incoming)
++            && std::equal(values, values + n, c.incomingValues);
++        if (!sameIncoming)
++        {
++            for (unsigned int k = 0; k < c.numIncoming; ++k)
++            {
++                const unsigned int id = c.incomingIDs[k];
++                unsigned int j = 0;
++                while (j < n && ids[j] != id) ++j;
++                if (j == n)
++                    RGDS_APPLY_RESOLVED(id, id < _uniformStackByID.size() ? _uniformStackByID[id] : 0)
++            }
++            for (unsigned int j0 = 0; j0 < n; ++j0)
++                RGDS_APPLY_RESOLVED(ids[j0], ids[j0] < _uniformStackByID.size() ? _uniformStackByID[ids[j0]] : 0)
++        }
++        #undef RGDS_APPLY_RESOLVED
++    }
++    else
++    {
++        ++_uniformPassRuns;
++        const UniformStack* matched[16];
++        for (unsigned int j = 0; j < n; ++j) matched[j] = 0;
++        for (std::vector<UniformStack*>::const_iterator it = _activeUniformStacks.begin(); it != _activeUniformStacks.end(); ++it)
++        {
++            const UniformStack* us = *it;
++            unsigned int j = 0;
++            while (j < n && ids[j] != us->nameID) ++j;
++            if (j < n) matched[j] = us;
++            else pcp->apply(*us->uniformVec.back().first);
++        }
++        for (unsigned int j = 0; j < n; ++j)
++        {
++            if (matched[j] && (matched[j]->uniformVec.back().second & StateAttribute::OVERRIDE) && !(values[j] & StateAttribute::PROTECTED))
++                pcp->apply(*matched[j]->uniformVec.back().first);
++            else
++                pcp->apply(*incoming[j]);
++        }
++    }
++
++    c.valid = true;
++    c.frameNumber = frame;
++    c.applyCount = pcp->_applyCount;
++    c.threadModifiedCount = Uniform::s_threadModifiedCount;
++    c.logSeq = _topChangeBase + static_cast<unsigned int>(_topChangeLog.size());
++    c.numIncoming = n;
++    for (unsigned int j = 0; j < n; ++j) { c.incoming[j] = incoming[j]; c.incomingValues[j] = values[j]; c.incomingIDs[j] = ids[j]; }
++}
++
+ inline void State::applyUniformList(UniformMap& uniformMap,const StateSet::UniformList& uniformList)
+ {
+     if (!_lastAppliedProgramObject) return;
+ 
++    // rgds: fast path over the active stacks only, matching names by ID instead of
++    // walking the whole string-keyed map. Same result as the merge below: incoming
++    // uniforms win unless the stack's top has OVERRIDE and the incoming one isn't PROTECTED.
++    enum { MaxFast = 16 };
++    if (&uniformMap == &_uniformMap && uniformList.size() <= MaxFast)
++    {
++        const Uniform* incoming[MaxFast];
++        StateAttribute::OverrideValue incomingValues[MaxFast];
++        unsigned int n = 0;
++        for (StateSet::UniformList::const_iterator it = uniformList.begin(); it != uniformList.end(); ++it, ++n)
++        {
++            incoming[n] = it->second.first.get();
++            incomingValues[n] = it->second.second;
++        }
++        applyActiveUniforms(_lastAppliedProgramObject, n, incoming, incomingValues);
++        return;
++    }
++
+     StateSet::UniformList::const_iterator ds_aitr=uniformList.begin();
+ 
+     UniformMap::iterator this_aitr=uniformMap.begin();
+@@ -2330,6 +2485,13 @@ inline void State::applyUniformMap(UniformMap& uniformMap)
+ {
+     if (!_lastAppliedProgramObject) return;
+ 
++    if (&uniformMap == &_uniformMap)
++    {
++        // rgds: only the non-empty stacks
++        applyActiveUniforms(_lastAppliedProgramObject, 0, 0, 0);
++        return;
++    }
++
+     for(UniformMap::iterator aitr=uniformMap.begin();
+         aitr!=uniformMap.end();
+         ++aitr)
+diff --git a/include/osg/Uniform b/include/osg/Uniform
+index 22fbc39..a5688dc 100644
+--- a/include/osg/Uniform
++++ b/include/osg/Uniform
+@@ -872,7 +872,10 @@ class OSG_EXPORT Uniform : public Object
+         /** Increment the modified count on the Uniform so Programs watching it know it update themselves.
+           * NOTE: automatically called during osg::Uniform::set*();
+           * you must call if modifying the internal data array directly. */
+-        inline void dirty() { ++_modifiedCount; }
++        inline void dirty() { ++_modifiedCount; ++s_threadModifiedCount; }
++
++        /** rgds: bumped by every dirty()/setModifiedCount() of any Uniform made by the calling thread. */
++        static thread_local unsigned int s_threadModifiedCount;
+ 
+         /** Set the internal data array for a osg::Uniform */
+         bool setArray( FloatArray* array );
+@@ -905,7 +908,7 @@ class OSG_EXPORT Uniform : public Object
+         Int64Array* getInt64Array() { return _int64Array.get(); }
+         const Int64Array* getInt64Array() const { return _int64Array.get(); }
+ 
+-        inline void setModifiedCount(unsigned int mc) { _modifiedCount = mc; }
++        inline void setModifiedCount(unsigned int mc) { _modifiedCount = mc; ++s_threadModifiedCount; }
+         inline unsigned int getModifiedCount() const { return _modifiedCount; }
+ 
+         /** Get the number that the Uniform's name maps to uniquely */
+diff --git a/src/osg/BufferObject.cpp b/src/osg/BufferObject.cpp
+index d731959..945814d 100644
+--- a/src/osg/BufferObject.cpp
++++ b/src/osg/BufferObject.cpp
+@@ -800,6 +800,7 @@ void GLBufferObjectSet::orphan(GLBufferObject* to)
+     // to avoid having to mutex the process of appling active TO's.
+     _pendingOrphanedGLBufferObjects.push_back(to);
+     ++_pendingOrphanedGLBufferObjectsSize;
++    ++_parent->_pendingOrphans;
+ }
+ 
+ void GLBufferObjectSet::remove(GLBufferObject* to)
+@@ -983,6 +984,11 @@ void GLBufferObjectManager::discardAllDeletedGLObjects()
+ 
+ void GLBufferObjectManager::flushDeletedGLObjects(double currentTime, double& availableTime)
+ {
++    // rgds: nothing pending and nothing that has to be deleted => skip the walk over all sets
++    if (_pendingOrphans == 0 && (_numOrphanedGLBufferObjects == 0 || _currGLBufferObjectPoolSize <= _maxGLBufferObjectPoolSize))
++        return;
++    _pendingOrphans.exchange(0);
++
+     ElapsedTime elapsedTime(&(getDeleteTime()));
+ 
+     for(GLBufferObjectSetMap::iterator itr = _glBufferObjectSetMap.begin();
+diff --git a/src/osg/Program.cpp b/src/osg/Program.cpp
+index 493d9fc..033c351 100644
+--- a/src/osg/Program.cpp
++++ b/src/osg/Program.cpp
+@@ -649,7 +649,8 @@ Program::PerContextProgram::PerContextProgram(const Program* program, unsigned i
+         _glProgramHandle(programHandle),
+         _loadedBinary(false),
+         _contextID( contextID ),
+-        _ownsProgramHandle(false)
++        _ownsProgramHandle(false),
++        _applyCount(0)
+ {
+     _program = program;
+     if (_glProgramHandle == 0)
+@@ -758,7 +759,9 @@ void Program::PerContextProgram::linkProgram(osg::State& state)
+ 
+     _uniformInfoMap.clear();
+     _attribInfoMap.clear();
+-    _lastAppliedUniformList.clear();
++    _uniformSlots.clear();
++    ++_applyCount;
++    _passCache.valid = false;
+ 
+     if (!_loadedBinary)
+     {
+@@ -929,6 +932,14 @@ void Program::PerContextProgram::linkProgram(osg::State& state)
+         delete [] name;
+     }
+ 
++    // rgds: flat lookup table for PerContextProgram::apply()
++    if (!_uniformInfoMap.empty())
++    {
++        _uniformSlots.resize(_uniformInfoMap.rbegin()->first + 1);
++        for (ActiveUniformMap::const_iterator itr = _uniformInfoMap.begin(); itr != _uniformInfoMap.end(); ++itr)
++            _uniformSlots[itr->first].location = itr->second._location;
++    }
++
+     // print atomic counter
+ 
+     if (_extensions->isShaderAtomicCountersSupported && !atomicCounterMap.empty())
+diff --git a/src/osg/State.cpp b/src/osg/State.cpp
+index 152decd..ebfa6e6 100644
+--- a/src/osg/State.cpp
++++ b/src/osg/State.cpp
+@@ -46,6 +46,10 @@ State::State():
+ {
+     _graphicsContext = 0;
+     _contextID = 0;
++    _topChangeBase = 0;
++    _uniformLogFrame = 0;
++    _uniformPassSkips = 0;
++    _uniformPassRuns = 0;
+ 
+     _shaderCompositionEnabled = false;
+     _shaderCompositionDirty = true;
+@@ -451,7 +455,10 @@ void State::reset()
+     {
+         UniformStack& us = uitr->second;
+         us.uniformVec.clear();
++        us.activeIndex = -1;
+     }
++    _activeUniformStacks.clear();
++    truncateTopChangeLog();
+ 
+ }
+ 
+@@ -668,8 +675,21 @@ void State::captureCurrentState(StateSet& stateset) const
+ 
+ }
+ 
++unsigned int State::s_uniformPassMiss[4] = {0, 0, 0, 0};
++
+ void State::apply(const StateSet* dstate)
+ {
++    // rgds: OSG_UNIFORM_STATS=1 prints how often whole uniform passes were skipped
++    static const bool s_uniformStats = getenv("OSG_UNIFORM_STATS") != 0;
++    if (s_uniformStats && _uniformPassSkips + _uniformPassRuns >= 40000)
++    {
++        OSG_NOTICE << "uniform passes: incremental " << _uniformPassSkips << " full " << _uniformPassRuns
++                   << " (new frame/program " << s_uniformPassMiss[0] << ", other applies " << s_uniformPassMiss[1]
++                   << ", draw-thread uniform changes " << s_uniformPassMiss[2] << ", log overflow " << s_uniformPassMiss[3]
++                   << ") active stacks " << _activeUniformStacks.size() << std::endl;
++        _uniformPassSkips = _uniformPassRuns = 0;
++        s_uniformPassMiss[0] = s_uniformPassMiss[1] = s_uniformPassMiss[2] = s_uniformPassMiss[3] = 0;
++    }
+     if (_checkGLErrors==ONCE_PER_ATTRIBUTE) checkGLErrors("start of State::apply(StateSet*)");
+ 
+     // equivalent to:
+diff --git a/src/osg/Uniform.cpp b/src/osg/Uniform.cpp
+index ef5e12c..021f682 100644
+--- a/src/osg/Uniform.cpp
++++ b/src/osg/Uniform.cpp
+@@ -1066,6 +1066,8 @@ GLenum Uniform::getInternalArrayType( Type t )
+ }
+ 
+ 
++thread_local unsigned int Uniform::s_threadModifiedCount = 0;
++
+ unsigned int Uniform::getNameID(const std::string& name)
+ {
+     typedef std::map<std::string, unsigned int> UniformNameIDMap;

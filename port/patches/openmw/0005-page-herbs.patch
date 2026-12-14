@@ -1,0 +1,126 @@
+diff --git a/apps/openmw/mwrender/objectpaging.cpp b/apps/openmw/mwrender/objectpaging.cpp
+--- a/apps/openmw/mwrender/objectpaging.cpp
++++ b/apps/openmw/mwrender/objectpaging.cpp
+@@ -8,6 +8,10 @@
+ #include <osg/MatrixTransform>
+ #include <osg/Sequence>
+ #include <osg/Switch>
++
++#include <cstdlib>
++
++#include <components/debug/debuglog.hpp>
+ #include <osgAnimation/BasicAnimationManager>
+ #include <osgParticle/ParticleProcessor>
+ #include <osgParticle/ParticleSystemUpdater>
+@@ -778,12 +782,22 @@
+ 
+             if (activeGrid)
+             {
+-                if (cnode->getNumChildrenRequiringUpdateTraversal() > 0
+-                    || SceneUtil::hasUserDescription(cnode, Constants::NightDayLabel)
+-                    || SceneUtil::hasUserDescription(cnode, Constants::HerbalismLabel)
+-                    || (cnode->getName() == "Collada visual scene group"
+-                        && dynamic_cast<const osgAnimation::BasicAnimationManager*>(cnode->getUpdateCallback())))
++                // rgds: herbs (HerbalismLabel) are merged too: the copy keeps the switch's
++                // unpicked child, and a herb gets its own node again (World::getAnimation
++                // un-pages it) when it is harvested or was already harvested on cell load.
++                const char* skip = cnode->getNumChildrenRequiringUpdateTraversal() > 0 ? "update traversal"
++                    : SceneUtil::hasUserDescription(cnode, Constants::NightDayLabel) ? "night/day"
++                    : (cnode->getName() == "Collada visual scene group"
++                          && dynamic_cast<const osgAnimation::BasicAnimationManager*>(cnode->getUpdateCallback()))
++                    ? "collada animation"
++                    : nullptr;
++                if (skip)
++                {
++                    static const bool debug = std::getenv("OPENMW_PAGING_DEBUG") != nullptr;
++                    if (debug)
++                        Log(Debug::Info) << "paging: not merged (" << skip << "): " << model;
+                     continue;
++                }
+                 else
+                     refnumSet->mRefnums.push_back(refNum);
+             }
+diff --git a/apps/openmw/mwworld/scene.cpp b/apps/openmw/mwworld/scene.cpp
+--- a/apps/openmw/mwworld/scene.cpp
++++ b/apps/openmw/mwworld/scene.cpp
+@@ -15,6 +15,8 @@
+ #include <components/esm/esmterrain.hpp>
+ #include <components/esm/records.hpp>
+ #include <components/esm3/loadcell.hpp>
++#include "containerstore.hpp"
++#include <components/esm3/loadcont.hpp>
+ #include <components/loadinglistener/loadinglistener.hpp>
+ #include <components/misc/convert.hpp>
+ #include <components/misc/resourcehelpers.hpp>
+@@ -94,6 +96,17 @@
+     {
+         if (ptr.getRefData().getBaseNode())
+             rendering.rotateObject(ptr, rotation);
++    }
++
++    bool isHarvestedHerb(const MWWorld::Ptr& ptr)
++    {
++        if (!Settings::game().mGraphicHerbalism || ptr.getType() != ESM::Container::sRecordId
++            || ptr.getRefData().getCustomData() == nullptr)
++            return false;
++        const MWWorld::LiveCellRef<ESM::Container>* ref = ptr.get<ESM::Container>();
++        if (!(ref->mBase->mFlags & ESM::Container::Organic))
++            return false;
++        return !ptr.getClass().getContainerStore(ptr).hasVisibleItems();
+     }
+ 
+     VFS::Path::Normalized getModel(const MWWorld::Ptr& ptr)
+@@ -122,6 +135,13 @@
+         ESM::RefNum refnum = ptr.getCellRef().getRefNum();
+         if (!refnum.hasContentFile() || !std::binary_search(pagedRefs.begin(), pagedRefs.end(), refnum))
+             ptr.getClass().insertObjectRendering(ptr, model, rendering);
++        else if (isHarvestedHerb(ptr))
++        {
++            // rgds: herbs are paged now; one that is already picked needs its own node to
++            // show the picked state, so take it out of its chunk like a disabled object
++            ptr.getClass().insertObjectRendering(ptr, model, rendering);
++            rendering.pagingBlacklistObject(ESM::Container::sRecordId, ptr);
++        }
+         else
+             ptr.getRefData().setBaseNode(pagedNode);
+         setNodeRotation(ptr, rendering, rotation);
+diff --git a/apps/openmw/mwclass/container.cpp b/apps/openmw/mwclass/container.cpp
+--- a/apps/openmw/mwclass/container.cpp
++++ b/apps/openmw/mwclass/container.cpp
+@@ -7,6 +7,10 @@
+ #include <components/esm3/loadcont.hpp>
+ #include <components/esm3/loadsoun.hpp>
+ #include <components/settings/values.hpp>
++#include <components/misc/constants.hpp>
++#include <components/resource/resourcesystem.hpp>
++#include <components/resource/scenemanager.hpp>
++#include <components/sceneutil/util.hpp>
+ 
+ #include "../mwbase/environment.hpp"
+ #include "../mwbase/soundmanager.hpp"
+@@ -86,10 +90,22 @@
+         if (!Settings::game().mGraphicHerbalism)
+             return false;
+         const MWRender::Animation* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr);
+-        if (animation == nullptr)
+-            return false;
++        if (animation != nullptr)
++            return animation->canBeHarvested();
+ 
+-        return animation->canBeHarvested();
++        // rgds: a herb merged by object paging has no animation of its own (it gets one
++        // when harvested); answer from its model like ObjectAnimation::canBeHarvested
++        if (ptr.getRefData().getBaseNode() == nullptr)
++            return false;
++        const MWWorld::LiveCellRef<ESM::Container>* ref = ptr.get<ESM::Container>();
++        if (!(ref->mBase->mFlags & ESM::Container::Organic))
++            return false;
++        const VFS::Path::Normalized model = getCorrectedModel(ptr);
++        if (model.empty())
++            return false;
++        osg::ref_ptr<const osg::Node> node
++            = MWBase::Environment::get().getResourceSystem()->getSceneManager()->getTemplate(model);
++        return node != nullptr && SceneUtil::hasUserDescription(node, Constants::HerbalismLabel);
+     }
+ 
+     void Container::respawn(const MWWorld::Ptr& ptr) const

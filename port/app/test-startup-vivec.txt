@@ -1,0 +1,9 @@
+Set CharGenState to -1
+StopScript "CharGen"
+StopScript "CharGenRace"
+StopScript "CharGenClass"
+StopScript "CharGenBirthsign"
+Set GameHour to 12
+ModRegion "Ascadian Isles Region" 100 0 0 0 0 0 0 0 0 0
+ChangeWeather "Ascadian Isles Region" 0
+Player->Position 30500 -74200 0 180

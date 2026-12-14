@@ -1,0 +1,472 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 388a90f9..2dff31a9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,6 +21,7 @@ SET(GL_SRC
+     ${CMAKE_CURRENT_SOURCE_DIR}/gl/eval.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/gl/face.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/gl/fog.c
++    ${CMAKE_CURRENT_SOURCE_DIR}/gl/counters.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/gl/fpe.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/gl/fpe_cache.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/gl/fpe_shader.c
+diff --git a/src/gl/counters.c b/src/gl/counters.c
+new file mode 100644
+index 00000000..7c5b1295
+--- /dev/null
++++ b/src/gl/counters.c
+@@ -0,0 +1,29 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include "counters.h"
++
++gl4es_counters_t gl4es_counters = {0};
++
++void gl4es_counters_tick(void) {
++    static int init = 0;
++    static struct timespec last;
++    if(!init) {
++        init = 1;
++        const char* e = getenv("LIBGL_COUNTERS");
++        gl4es_counters.enabled = e && *e && *e!='0';
++        clock_gettime(CLOCK_MONOTONIC, &last);
++    }
++    if(!gl4es_counters.enabled) return;
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    double dt = (now.tv_sec-last.tv_sec) + (now.tv_nsec-last.tv_nsec)*1e-9;
++    if(dt < 2.0) return;
++    gl4es_counters_t* c = &gl4es_counters;
++    fprintf(stderr, "LIBGL counters/s: draws %.0f useprog %.0f uniform_upload %.0f uniform_cached %.0f sync_full %.0f sync_skip %.0f custom_prog %.0f snap_skip %.0f\n",
++        c->draws/dt, c->use_program/dt, c->uniform_upload/dt, c->uniform_cached/dt, c->sync_full/dt, c->sync_skip/dt, c->custom_prog/dt, c->snap_skip/dt);
++    int en = c->enabled;
++    *c = (gl4es_counters_t){0};
++    c->enabled = en;
++    last = now;
++}
+diff --git a/src/gl/counters.h b/src/gl/counters.h
+new file mode 100644
+index 00000000..3888b8ea
+--- /dev/null
++++ b/src/gl/counters.h
+@@ -0,0 +1,15 @@
++// rgds: optional per-second counters of gl4es work (LIBGL_COUNTERS=1).
++#ifndef _GL4ES_COUNTERS_H_
++#define _GL4ES_COUNTERS_H_
++
++typedef struct {
++    int enabled;
++    unsigned long draws, use_program, uniform_upload, uniform_cached, sync_full, sync_skip, custom_prog, snap_skip;
++} gl4es_counters_t;
++
++extern gl4es_counters_t gl4es_counters;
++void gl4es_counters_tick(void);   // call once per draw
++
++#define GL4ES_COUNT(f) do { gl4es_counters.f++; } while(0)
++
++#endif
+diff --git a/src/gl/fpe.c b/src/gl/fpe.c
+index 23748ed6..d3096995 100644
+--- a/src/gl/fpe.c
++++ b/src/gl/fpe.c
+@@ -1,3 +1,5 @@
++#include <time.h>
++#include <stdlib.h>
+ #include "../glx/hardext.h"
+ #include "array.h"
+ #include "debug.h"
+@@ -12,6 +14,7 @@
+ #include "shaderconv.h"
+ #include "fpe_cache.h"
+ #include "fpe.h"
++#include "counters.h"
+ 
+ //#define DEBUG
+ #ifdef DEBUG
+@@ -143,6 +146,28 @@ void APIENTRY_GL4ES fpe_ReleventState_DefaultVertex(fpe_state_t *dest, fpe_state
+ 
+ void APIENTRY_GL4ES fpe_ReleventState(fpe_state_t *dest, fpe_state_t *src, int fixed)
+ {
++    if(!fixed) {
++        // rgds: for a user GLSL program, fpe_CustomVertexShader/fpe_CustomFragmentShader
++        // only read clip planes, alpha test and (with LIBGL_SHADERBLEND) blending. Keep
++        // only those, so programs that need no customization stay unmodified, and
++        // variants that differ only in unused state (texture formats, texenv...) share
++        // one program instead of forcing extra program switches and uniform syncs.
++        memset(dest, 0, sizeof(fpe_state_t));
++        dest->plane = src->plane;
++        dest->alphatest = src->alphatest;
++        if(src->alphatest)
++            dest->alphafunc = src->alphafunc;
++        if(src->blend_enable) {
++            dest->blend_enable = 1;
++            dest->blendsrcrgb = src->blendsrcrgb;
++            dest->blendsrcalpha = src->blendsrcalpha;
++            dest->blenddstrgb = src->blenddstrgb;
++            dest->blenddstalpha = src->blenddstalpha;
++            dest->blendeqrgb = src->blendeqrgb;
++            dest->blendeqalpha = src->blendeqalpha;
++        }
++        return;
++    }
+     // filter out some non relevant state (like texture stuff if texture is disabled)
+     memcpy(dest, src, sizeof(fpe_state_t));
+     // alpha test
+@@ -592,7 +617,14 @@ program_t* APIENTRY_GL4ES fpe_CustomShader_DefaultVertex(program_t* glprogram, f
+ }
+ 
+ void APIENTRY_GL4ES fpe_SyncUniforms(uniformcache_t *cache, program_t* glprogram) {
+-    //TODO: Optimize this...
++    // rgds: nothing changed in the father's cache since the last sync => skip
++    if(glprogram->synced_from == cache && glprogram->synced_gen == cache->gen) {
++        GL4ES_COUNT(sync_skip);
++        return;
++    }
++    glprogram->synced_from = cache;
++    glprogram->synced_gen = cache->gen;
++    GL4ES_COUNT(sync_full);
+     khash_t(uniformlist) *uniforms = glprogram->uniform;
+     uniform_t *m;
+     khint_t k;
+@@ -794,12 +826,50 @@ void APIENTRY_GL4ES fpe_glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz) {
+     noerrorShim();
+ }
+ 
++// rgds: LIBGL_DRAWDUMP=N dumps N draw calls (program, textures, state) to stderr,
++// starting 40 s after the first draw; programs are described once by their uniforms.
++int gl4es_in_renderlist = 0;
++static void rgds_dump_draw(GLenum mode, GLsizei count) {
++    static int remaining = -1;
++    static struct timespec start;
++    static unsigned char seen[8192];
++    if(remaining == 0) return;
++    if(remaining == -1) {
++        const char* e = getenv("LIBGL_DRAWDUMP");
++        if(!e || !*e) { remaining = 0; return; }
++        remaining = -2 - atoi(e);   // armed, not started
++        clock_gettime(CLOCK_MONOTONIC, &start);
++        return;
++    }
++    if(remaining < -1) {
++        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
++        if(now.tv_sec - start.tv_sec < 40) return;
++        remaining = -2 - remaining;
++    }
++    --remaining;
++    program_t* p = glstate->gleshard->glprogram;
++    GLuint pid = glstate->gleshard->program;
++    if(p && pid < sizeof(seen) && !seen[pid]) {
++        seen[pid] = 1;
++        fprintf(stderr, "DUMP PROG %u:", pid);
++        uniform_t *m; khint_t k;
++        kh_foreach(p->uniform, k, m, if(!m->builtin) fprintf(stderr, " %s", m->name); );
++        fprintf(stderr, "\n");
++    }
++    int tex[4];
++    for(int i=0;i<4;i++) { gltexture_t* t = glstate->texture.bound[i][ENABLED_TEX2D]; tex[i] = t ? (int)t->glname : 0; }
++    fprintf(stderr, "DUMP DRAW fb=%u prog=%u list=%d mode=%x count=%d tex=%d,%d,%d,%d blend=%d dmask=%d\n",
++        glstate->fbo.current_fb ? glstate->fbo.current_fb->id : 0, pid, gl4es_in_renderlist, mode, count,
++        tex[0], tex[1], tex[2], tex[3], glstate->enable.blend, glstate->depth.mask);
++}
++
+ void APIENTRY_GL4ES fpe_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+     DBG(printf("fpe_glDrawArrays(%s, %d, %d), program=%d, instanceID=%u\n", PrintEnum(mode), first, count, glstate->glsl->program, glstate->instanceID);)
+     scratch_t scratch = {0};
+     realize_glenv(mode==GL_POINTS, first, count, 0, NULL, &scratch);
+     LOAD_GLES(glDrawArrays);
+     gles_glDrawArrays(mode, first, count);
++    GL4ES_COUNT(draws); gl4es_counters_tick(); rgds_dump_draw(mode, count);
+     free_scratch(&scratch);
+ }
+ 
+@@ -817,6 +887,7 @@ void APIENTRY_GL4ES fpe_glDrawElements(GLenum mode, GLsizei count, GLenum type,
+     }
+     realize_bufferIndex();
+     gles_glDrawElements(mode, count, type, indices);
++    GL4ES_COUNT(draws); gl4es_counters_tick(); rgds_dump_draw(mode, count);
+     if(use_vbo)
+         wantBufferIndex(0);
+     free_scratch(&scratch);
+@@ -1074,8 +1145,13 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+     // activate program if needed
+     if(glstate->glsl->program) {
+         // but first, check if some fixedpipeline state (like GL_ALPHA_TEST) need to alter the original program
++        // rgds: only clip planes, alpha test and shader blending customize a GLSL program
++        // (see fpe_ReleventState); test them directly instead of building and scanning a state
++        const fpe_state_t* fs = glstate->fpe_state;
++        const int need_custom = fs->plane || fs->alphatest || fs->blend_enable;
+         fpe_state_t state;
+-        fpe_ReleventState(&state, glstate->fpe_state, 0);
++        if(need_custom)
++            fpe_ReleventState(&state, glstate->fpe_state, 0);
+         GLuint program = glstate->glsl->program;
+         program_t *glprogram = glstate->glsl->glprogram;
+         if(glprogram->default_vertex) {
+@@ -1085,13 +1161,14 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+                 glprogram->fpe_cache = fpe_NewCache();
+             glprogram = fpe_CustomShader_DefaultVertex(glprogram, &vertex_state);    // fetch from cache if exist or create it
+             program = glprogram->id;
+-        } else if(!fpe_IsEmpty(&state))
++        } else if(need_custom && !fpe_IsEmpty(&state))
+         {
+             // need to create a new program for that...
+             DBG(printf("GLSL program %d need customization => ", program);)
+             if(!glprogram->fpe_cache)
+                 glprogram->fpe_cache = fpe_NewCache();
+             glprogram = fpe_CustomShader(glprogram, &state);    // fetch from cache if exist or create it
++            GL4ES_COUNT(custom_prog);
+             program = glprogram->id;
+             DBG(printf("%d\n", program);)
+         }
+@@ -1099,7 +1176,7 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+         {
+             glstate->gleshard->program = program;
+             glstate->gleshard->glprogram = glprogram;
+-            gles_glUseProgram(glstate->gleshard->program);
++            gles_glUseProgram(glstate->gleshard->program); GL4ES_COUNT(use_program);
+             DBG(printf("Use GLSL program %d\n", glstate->gleshard->program);)
+         }
+         // synchronize uniforms with parent!
+@@ -1111,7 +1188,7 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+         {
+             glstate->gleshard->program = glstate->fpe->prog;
+             glstate->gleshard->glprogram = glstate->fpe->glprogram;
+-            gles_glUseProgram(glstate->gleshard->program);
++            gles_glUseProgram(glstate->gleshard->program); GL4ES_COUNT(use_program);
+             DBG(printf("Use FPE program %d\n", glstate->gleshard->program);)
+         }
+     }
+@@ -1211,6 +1288,14 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+             if(glprogram->builtin_matrix[MAT_T0+i*4]!=-1 || glprogram->builtin_matrix[MAT_T0_I+i*4]!=-1
+                 || glprogram->builtin_matrix[MAT_T0_T+i*4]!=-1 || glprogram->builtin_matrix[MAT_T0_IT+i*4]!=-1)
+             {
++                // rgds: skip when this unit's matrix is what was last uploaded to this program
++                const GLfloat* tm = getTexMat(i);
++                if((glprogram->snap_valid & (RGDS_SNAP_TEXMAT0<<i)) && !memcmp(glprogram->snap_texmat[i], tm, 16*sizeof(GLfloat))) {
++                    GL4ES_COUNT(snap_skip);
++                    continue;
++                }
++                memcpy(glprogram->snap_texmat[i], tm, 16*sizeof(GLfloat));
++                glprogram->snap_valid |= (RGDS_SNAP_TEXMAT0<<i);
+                 GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_T0+i*4], 1, GL_FALSE, getTexMat(i));
+                 GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_T0_T+i*4], 1, GL_TRUE, getTexMat(i));
+                 if(glprogram->builtin_matrix[MAT_T0_I+i*4]!=-1 || glprogram->builtin_matrix[MAT_T0_IT+i*4]!=-1) {
+@@ -1273,6 +1358,22 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+                 GoUniformfv(glprogram, glprogram->builtin_lightprod[1][i].specular, 4, 1, tmp);
+             }
+         }
++        // rgds: material + light model ambient only change with glMaterial/glLightModel/glColorMaterial
++        GLfloat snap[2][17+4];
++        for(int f=0; f<2; f++) {
++            material_t* mt = f?&glstate->material.back:&glstate->material.front;
++            memcpy(snap[f]+0, mt->emission, 4*sizeof(GLfloat));
++            memcpy(snap[f]+4, mt->ambient, 4*sizeof(GLfloat));
++            memcpy(snap[f]+8, mt->diffuse, 4*sizeof(GLfloat));
++            memcpy(snap[f]+12, mt->specular, 4*sizeof(GLfloat));
++            snap[f][16] = mt->shininess;
++            memcpy(snap[f]+17, glstate->light.ambient, 4*sizeof(GLfloat));
++        }
++        if((glprogram->snap_valid & RGDS_SNAP_MATERIAL) && !memcmp(glprogram->snap_material, snap, sizeof(snap))) {
++            GL4ES_COUNT(snap_skip);
++        } else {
++        memcpy(glprogram->snap_material, snap, sizeof(snap));
++        glprogram->snap_valid |= RGDS_SNAP_MATERIAL;
+         if(glprogram->builtin_lightmodel.ambient!=-1) {
+             GoUniformfv(glprogram, glprogram->builtin_lightmodel.ambient, 4, 1, glstate->light.ambient);
+         }
+@@ -1304,6 +1405,7 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+             vector4_add(tmp, glstate->material.back.emission, tmp);
+             GoUniformfv(glprogram, glprogram->builtin_lightmodelprod[1].sceneColor, 4, 1, tmp);
+         }
++        } // rgds snapshot
+     }
+     // Instance ID
+     if(glprogram->builtin_instanceID!=-1)
+@@ -1311,8 +1413,14 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
+         GoUniformiv(glprogram, glprogram->builtin_instanceID, 1, 1, &glstate->instanceID);
+     }
+     // fog parameters
+-    if(glprogram->builtin_fog.has)
++    GLfloat fogsnap[7] = {glstate->fog.color[0], glstate->fog.color[1], glstate->fog.color[2], glstate->fog.color[3],
++                          glstate->fog.density, glstate->fog.start, glstate->fog.end};
++    if(glprogram->builtin_fog.has && (glprogram->snap_valid & RGDS_SNAP_FOG) && !memcmp(glprogram->snap_fog, fogsnap, sizeof(fogsnap))) {
++        GL4ES_COUNT(snap_skip);   // rgds: fog unchanged since the last upload to this program
++    } else if(glprogram->builtin_fog.has)
+     {
++        memcpy(glprogram->snap_fog, fogsnap, sizeof(fogsnap));
++        glprogram->snap_valid |= RGDS_SNAP_FOG;
+         GoUniformfv(glprogram, glprogram->builtin_fog.color, 4, 1, glstate->fog.color);
+         GoUniformfv(glprogram, glprogram->builtin_fog.density, 1, 1, &glstate->fog.density);
+         GoUniformfv(glprogram, glprogram->builtin_fog.start, 1, 1, &glstate->fog.start);
+@@ -1554,7 +1662,7 @@ void realize_blitenv(int alpha) {
+     LOAD_GLES2(glUseProgram);
+     if(glstate->gleshard->program != ((alpha)?glstate->blit->program_alpha:glstate->blit->program)) {
+         glstate->gleshard->program = ((alpha)?glstate->blit->program_alpha:glstate->blit->program);
+-        gles_glUseProgram(glstate->gleshard->program);
++        gles_glUseProgram(glstate->gleshard->program); GL4ES_COUNT(use_program);
+     }
+     // set VertexAttrib if needed
+     unboundBuffers();
+diff --git a/src/gl/listdraw.c b/src/gl/listdraw.c
+index d616b3b8..3ceec1ef 100644
+--- a/src/gl/listdraw.c
++++ b/src/gl/listdraw.c
+@@ -359,8 +359,10 @@ int fill_lineIndices(modeinit_t *modes, int length, GLenum mode, GLushort* indic
+     return k;
+ }
+ 
++extern int gl4es_in_renderlist;
+ void draw_renderlist(renderlist_t *list) {
+     if (!list) return;
++    ++gl4es_in_renderlist;
+     // go to 1st...
+     while (list->prev) list = list->prev;
+     // ok, go on now, draw everything
+@@ -861,4 +863,5 @@ void draw_renderlist(renderlist_t *list) {
+         if(list->post_normal) gl4es_glNormal3fv(list->post_normals);
+     } while ((list = list->next));
+     gl4es_glPopClientAttrib();
++    --gl4es_in_renderlist;
+ }
+diff --git a/src/gl/program.c b/src/gl/program.c
+index 5b6c7fff..007cc91e 100644
+--- a/src/gl/program.c
++++ b/src/gl/program.c
+@@ -603,6 +603,8 @@ static void fill_program(program_t *glprogram)
+         glprogram->cache.cache = malloc(glprogram->cache.cap);
+     }
+     memset(glprogram->cache.cache, 0, glprogram->cache.cap);
++    glprogram->cache.gen = ++gl4es_uniform_gen;
++    glprogram->snap_valid = 0;
+     //Maybe Sampler uniform should not be initialized to 0, but to -1, to be sure the value is initialized?
+     if(glprogram->uniform) {
+         uniform_t *m;
+diff --git a/src/gl/program.h b/src/gl/program.h
+index e9e90741..5c429d96 100644
+--- a/src/gl/program.h
++++ b/src/gl/program.h
+@@ -115,12 +115,20 @@ typedef struct {
+ 
+ KHASH_MAP_DECLARE_INT(uniformlist, uniform_t *);
+ 
++#define RGDS_SNAP_MATERIAL  1
++#define RGDS_SNAP_FOG       2
++#define RGDS_SNAP_TEXMAT0   4   // one bit per texture unit from here
++
+ typedef struct {
+     void*           cache;  // buffer of the uniform size
+     int             cap;    // capacity of the cache
+     int             size;   // next available free space in the cache
++    unsigned long long gen; // bumped on every write (rgds: skip redundant father/son syncs)
+ } uniformcache_t;
+ 
++extern unsigned long long gl4es_uniform_gen;   // global generation source
++
++
+ typedef struct {
+     int         has;
+     GLint       ambient; //vec4
+@@ -274,6 +282,14 @@ typedef struct {
+     GLint                           samplersCube[MAX_TEX];
+     // that will be an fpe_cache_t*
+     void*                           fpe_cache;
++    const void*                     synced_from;    // father cache last sync'd from
++    unsigned long long              synced_gen;     // father cache generation at that sync
++    // rgds: snapshot of fixed-function state last uploaded to the builtin uniforms,
++    // so unchanged groups are skipped with one memcmp (reset when the program is (re)filled)
++    int                             snap_valid;     // RGDS_SNAP_* bits
++    GLfloat                         snap_material[2][17+4]; // emission, ambient, diffuse, specular, shininess + lightmodel ambient
++    GLfloat                         snap_fog[7];    // color, density, start, end
++    GLfloat                         snap_texmat[MAX_TEX][16];
+ } program_t;
+ 
+ KHASH_MAP_DECLARE_INT(programlist, program_t *);
+diff --git a/src/gl/uniform.c b/src/gl/uniform.c
+index 98b56148..041e3061 100644
+--- a/src/gl/uniform.c
++++ b/src/gl/uniform.c
+@@ -1,4 +1,7 @@
+ #include "uniform.h"
++#include "counters.h"
++
++unsigned long long gl4es_uniform_gen = 0;
+ 
+ #include "../glx/hardext.h"
+ #include "gl4es.h"
+@@ -187,11 +190,14 @@ void GoUniformfv(program_t *glprogram, GLint location, int size, int count, cons
+     // ok, check the value in the cache
+     int rsize = sizeof(GLfloat)*size*count;
+     if (memcmp((char*)glprogram->cache.cache + m->cache_offs, value, rsize)==0) {
++        GL4ES_COUNT(uniform_cached);
+         noerrorShim();
+         return; // nothing to do, same value already there
+     }
+     // update uniform
+     memcpy((char*)glprogram->cache.cache + m->cache_offs, value, rsize);
++    glprogram->cache.gen = ++gl4es_uniform_gen;
++    GL4ES_COUNT(uniform_upload);
+     LOAD_GLES2(glUniform1fv);
+     LOAD_GLES2(glUniform2fv);
+     LOAD_GLES2(glUniform3fv);
+@@ -234,12 +240,15 @@ void GoUniformiv(program_t *glprogram, GLint location, int size, int count, cons
+     // ok, check the value in the cache
+     int rsize = sizeof(GLint)*size*count;
+     if (memcmp((char*)glprogram->cache.cache + m->cache_offs, value, rsize)==0) {
++        GL4ES_COUNT(uniform_cached);
+         noerrorShim();
+         return; // nothing to do, same value already there
+     }
+     DBG(printf("Uniform updated, cache=%p(%d/%d), offset=%p, size=%d\n", glprogram->cache.cache, glprogram->cache.size, glprogram->cache.cap, (void*)m->cache_offs, rsize);)
+     // update uniform
+     memcpy((char*)glprogram->cache.cache + m->cache_offs, value, rsize);
++    glprogram->cache.gen = ++gl4es_uniform_gen;
++    GL4ES_COUNT(uniform_upload);
+     LOAD_GLES2(glUniform1iv);
+     LOAD_GLES2(glUniform2iv);
+     LOAD_GLES2(glUniform3iv);
+@@ -557,11 +566,14 @@ void GoUniformMatrix2fv(program_t *glprogram, GLint location, GLsizei count, GLb
+     // ok, check the value in the cache
+     int rsize = sizeof(GLfloat)*2*2*count;
+     if (memcmp((char*)glprogram->cache.cache + m->cache_offs, v, rsize)==0) {
++        GL4ES_COUNT(uniform_cached);
+         noerrorShim();
+         return; // nothing to do, same value already there
+     }
+     // update uniform
+     memcpy((char*)glprogram->cache.cache + m->cache_offs, v, rsize);
++    glprogram->cache.gen = ++gl4es_uniform_gen;
++    GL4ES_COUNT(uniform_upload);
+     LOAD_GLES2(glUniformMatrix2fv);
+     if (gles_glUniformMatrix2fv) {
+         gles_glUniformMatrix2fv(m->id, count, GL_FALSE, v);
+@@ -623,11 +635,14 @@ void GoUniformMatrix3fv(program_t *glprogram, GLint location, GLsizei count, GLb
+     // ok, check the value in the cache
+     int rsize = sizeof(GLfloat)*3*3*count;
+     if (memcmp((char*)glprogram->cache.cache + m->cache_offs, v, rsize)==0) {
++        GL4ES_COUNT(uniform_cached);
+         noerrorShim();
+         return; // nothing to do, same value already there
+     }
+     // update uniform
+     memcpy((char*)glprogram->cache.cache + m->cache_offs, v, rsize);
++    glprogram->cache.gen = ++gl4es_uniform_gen;
++    GL4ES_COUNT(uniform_upload);
+     LOAD_GLES2(glUniformMatrix3fv);
+     if (gles_glUniformMatrix3fv) {
+         gles_glUniformMatrix3fv(m->id, count, GL_FALSE, v);
+@@ -685,11 +700,14 @@ void GoUniformMatrix4fv(program_t *glprogram, GLint location, GLsizei count, GLb
+     // ok, check the value in the cache
+     int rsize = sizeof(GLfloat)*4*4*count;
+     if (memcmp((char*)glprogram->cache.cache + m->cache_offs, v, rsize)==0) {
++        GL4ES_COUNT(uniform_cached);
+         noerrorShim();
+         return; // nothing to do, same value already there
+     }
+     // update uniform
+     memcpy((char*)glprogram->cache.cache + m->cache_offs, v, rsize);
++    glprogram->cache.gen = ++gl4es_uniform_gen;
++    GL4ES_COUNT(uniform_upload);
+     LOAD_GLES2(glUniformMatrix4fv);
+     if (gles_glUniformMatrix4fv) {
+         gles_glUniformMatrix4fv(m->id, count, GL_FALSE, v);

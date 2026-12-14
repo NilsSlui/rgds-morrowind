@@ -1,0 +1,1233 @@
+diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
+--- a/apps/openmw/engine.cpp
++++ b/apps/openmw/engine.cpp
+@@ -20,6 +20,7 @@
+ #include <components/vfs/manager.hpp>
+ #include <components/vfs/registerarchives.hpp>
+ 
++#include <components/sdlutil/bottomscreen.hpp>
+ #include <components/sdlutil/imagetosurface.hpp>
+ #include <components/sdlutil/sdlgraphicswindow.hpp>
+ 
+@@ -721,6 +722,9 @@
+ 
+         traits->alpha = 0; // set to 0 to stop ScreenCaptureHandler reading the alpha channel
+     }
++
++    // RG DS: the second screen (before the GUI is set up, which checks for it).
++    SDLUtil::BottomScreen::open(mWindow);
+ 
+     osg::ref_ptr<osg::Camera> camera = mViewer->getCamera();
+     camera->setGraphicsContext(graphicsWindow);
+diff --git a/apps/openmw/mwgui/mapwindow.cpp b/apps/openmw/mwgui/mapwindow.cpp
+index bfedcab..fb1c591 100644
+--- a/apps/openmw/mwgui/mapwindow.cpp
++++ b/apps/openmw/mwgui/mapwindow.cpp
+@@ -1646,4 +1646,35 @@ namespace MWGui
+         return mLocalMapRender->isPositionExplored(nX, nY, cellX, cellY);
+     }
+ 
++    BottomMap::BottomMap(CustomMarkerCollection& customMarkers, MWRender::LocalMap* localMapRender)
++        : WindowBase("openmw_bottom_map.layout")
++        // like the HUD minimap: the map window's fog of war hides most of it
++        , LocalMapBase(customMarkers, localMapRender, Settings::map().mLocalMapHudFogOfWar)
++    {
++        MyGUI::ScrollView* map;
++        MyGUI::ImageBox* compass;
++        getWidget(map, "LocalMap");
++        getWidget(compass, "Compass");
++        map->setNeedMouseFocus(false);
++        LocalMapBase::init(map, compass, getLocalViewingDistance());
++    }
++
++    void BottomMap::onFrame(float dt)
++    {
++        // Interiors are small at the exterior scale (a house is ~60 px): zoom in there.
++        if (mActiveCell != nullptr)
++        {
++            const float zoom = mActiveCell->isExterior() ? 1.f : 3.f;
++            if (zoom != mLocalMapZoom)
++            {
++                mLocalMapZoom = zoom;
++                updateLocalMap();
++                // make the next setPlayerPos()/setPlayerDir() reposition and recentre
++                mCurPos = osg::Vec2f(1e9f, 1e9f);
++                mLastDirectionX = mLastDirectionY = 2.f;
++            }
++        }
++        LocalMapBase::onFrame(dt);
++    }
++
+ }
+diff --git a/apps/openmw/mwgui/mapwindow.hpp b/apps/openmw/mwgui/mapwindow.hpp
+index 50894b2..ce25e4e 100644
+--- a/apps/openmw/mwgui/mapwindow.hpp
++++ b/apps/openmw/mwgui/mapwindow.hpp
+@@ -193,6 +193,15 @@ namespace MWGui
+         void updateDoorMarkers();
+     };
+ 
++    // The RG DS bottom screen: the local map, full screen and centred on the player.
++    class BottomMap : public WindowBase, public LocalMapBase
++    {
++    public:
++        BottomMap(CustomMarkerCollection& customMarkers, MWRender::LocalMap* localMapRender);
++
++        void onFrame(float dt) override;
++    };
++
+     class EditNoteDialog : public MWGui::WindowModal
+     {
+     public:
+diff --git a/apps/openmw/mwgui/windowmanagerimp.cpp b/apps/openmw/mwgui/windowmanagerimp.cpp
+index 5c90de5..3361889 100644
+--- a/apps/openmw/mwgui/windowmanagerimp.cpp
++++ b/apps/openmw/mwgui/windowmanagerimp.cpp
+@@ -61,6 +61,8 @@
+ #include "../mwbase/luamanager.hpp"
+ #include "../mwbase/soundmanager.hpp"
+ #include "../mwbase/statemanager.hpp"
++
++#include <components/sdlutil/bottomscreen.hpp>
+ #include "../mwbase/world.hpp"
+ 
+ #include "../mwrender/vismask.hpp"
+@@ -398,6 +400,14 @@ namespace MWGui
+         mHud = hud.get();
+         mWindows.push_back(std::move(hud));
+ 
++        if (SDLUtil::BottomScreen::usable())
++        {
++            auto bottomMap = std::make_unique<BottomMap>(mCustomMarkers, mLocalMapRender.get());
++            mBottomMap = bottomMap.get();
++            mBottomMap->setVisible(false);
++            mWindows.push_back(std::move(bottomMap));
++        }
++
+         mToolTips = std::make_unique<ToolTips>();
+ 
+         auto scrollWindow = std::make_unique<ScrollWindow>();
+@@ -633,6 +643,26 @@ namespace MWGui
+         mConsole->updateSelectedObjectPtr(currentPtr, newPtr);
+     }
+ 
++    void WindowManager::updateBottomScreen()
++    {
++        if (!mBottomMap)
++            return;
++        // RG DS: in-game menus go to the bottom screen (touch works there: the panel's
++        // touches arrive as mouse events at the same coordinates); the top keeps the
++        // world and the HUD. Also the Esc menu, the title screen's menu (its artwork
++        // stays on top) and message boxes with buttons. The console and loading
++        // screens stay on top (the console is no GUI mode: a menu opened from it
++        // still goes down).
++        const bool loading = (getMode() == GM_Loading || getMode() == GM_LoadingWallpaper);
++        const bool running
++            = MWBase::Environment::get().getStateManager()->getState() != MWBase::StateManager::State_NoGame;
++        const bool menusOnBottom = !loading && (!mGuiModes.empty() || isInteractiveMessageBoxActive());
++        MyGUIPlatform::RenderManager::getInstance().setMenusOnBottom(menusOnBottom);
++        const bool mapVisible = running && !loading && !menusOnBottom;
++        if (mBottomMap->isVisible() != mapVisible)
++            mBottomMap->setVisible(mapVisible);
++    }
++
+     void WindowManager::updateVisible()
+     {
+         bool loading = (getMode() == GM_Loading || getMode() == GM_LoadingWallpaper);
+@@ -650,6 +680,8 @@ namespace MWGui
+ 
+         bool gameMode = !isGuiMode();
+ 
++        updateBottomScreen();
++
+         MWBase::Environment::get().getInputManager()->changeInputMode(!gameMode);
+ 
+         mInputBlocker->setVisible(gameMode);
+@@ -887,6 +919,11 @@ namespace MWGui
+         mMap->setPlayerPos(x, y, u, v);
+         mHud->setPlayerDir(playerdirection.x(), playerdirection.y());
+         mHud->setPlayerPos(x, y, u, v);
++        if (mBottomMap)
++        {
++            mBottomMap->setPlayerDir(playerdirection.x(), playerdirection.y());
++            mBottomMap->setPlayerPos(x, y, u, v);
++        }
+     }
+ 
+     WindowBase* WindowManager::getActiveControllerWindow()
+@@ -995,6 +1032,8 @@ namespace MWGui
+     void WindowManager::update(float frameDuration)
+     {
+         handleScheduledMessageBoxes();
++        // RG DS: closing a message box doesn't call updateVisible()
++        updateBottomScreen();
+ 
+         bool gameRunning
+             = MWBase::Environment::get().getStateManager()->getState() != MWBase::StateManager::State_NoGame;
+@@ -1100,6 +1139,8 @@ namespace MWGui
+         mDragAndDrop->onFrame();
+ 
+         mHud->onFrame(frameDuration);
++        if (mBottomMap)
++            mBottomMap->onFrame(frameDuration);
+ 
+         mPostProcessorHud->onFrame(frameDuration);
+ 
+@@ -1146,6 +1187,8 @@ namespace MWGui
+     {
+         mMap->setActiveCell(cell);
+         mHud->setActiveCell(cell);
++        if (mBottomMap)
++            mBottomMap->setActiveCell(cell);
+     }
+ 
+     void WindowManager::setDrowningBarVisibility(bool visible)
+diff --git a/apps/openmw/mwgui/windowmanagerimp.hpp b/apps/openmw/mwgui/windowmanagerimp.hpp
+index aa9947c..faa5e35 100644
+--- a/apps/openmw/mwgui/windowmanagerimp.hpp
++++ b/apps/openmw/mwgui/windowmanagerimp.hpp
+@@ -91,6 +91,7 @@ namespace MWGui
+ {
+     class HUD;
+     class MapWindow;
++    class BottomMap;
+     class MainMenu;
+     class StatsWindow;
+     class InventoryWindow;
+@@ -440,6 +441,7 @@ namespace MWGui
+         CustomMarkerCollection mCustomMarkers;
+ 
+         HUD* mHud;
++        BottomMap* mBottomMap = nullptr; // RG DS bottom screen, if there is one
+         MapWindow* mMap;
+         std::unique_ptr<MWRender::LocalMap> mLocalMapRender;
+         std::unique_ptr<ToolTips> mToolTips;
+@@ -539,6 +541,7 @@ namespace MWGui
+         bool mRestAllowed;
+ 
+         void updateVisible(); // Update visibility of all windows based on mode, shown and allowed settings
++        void updateBottomScreen(); // RG DS: menus or map on the bottom screen
+ 
+         void updateMap();
+ 
+diff --git a/apps/openmw/mwinput/mousemanager.cpp b/apps/openmw/mwinput/mousemanager.cpp
+index 4186b5a..85c960e 100644
+--- a/apps/openmw/mwinput/mousemanager.cpp
++++ b/apps/openmw/mwinput/mousemanager.cpp
+@@ -1,6 +1,9 @@
+ #include "mousemanager.hpp"
+ 
+ #include <MyGUI_Button.h>
++#include <MyGUI_Widget.h>
++
++#include <cmath>
+ #include <MyGUI_InputManager.h>
+ #include <MyGUI_RenderManager.h>
+ 
+@@ -11,6 +14,7 @@
+ #include "../mwbase/environment.hpp"
+ #include "../mwbase/inputmanager.hpp"
+ #include "../mwbase/luamanager.hpp"
++#include "../mwbase/statemanager.hpp"
+ #include "../mwbase/windowmanager.hpp"
+ #include "../mwbase/world.hpp"
+ 
+@@ -45,8 +49,71 @@ namespace MWInput
+         mGuiCursorY = h / (2.f * uiScale);
+     }
+ 
++    bool MouseManager::handleTouchSwipe(const SDLUtil::MouseMotionEvent& arg)
++    {
++        if (arg.which != SDL_TOUCH_MOUSEID || !mTouchHeld
++            || !MWBase::Environment::get().getWindowManager()->isGuiMode())
++            return false;
++        const float dx = static_cast<float>(arg.x) - mTouchDownX;
++        const float dy = static_cast<float>(arg.y) - mTouchDownY;
++        constexpr float startDistance = 24.f; // screen pixels before a move counts as a drag or swipe
++        constexpr float notchDistance = 30.f; // screen pixels per wheel notch
++        if (mTouchPending)
++        {
++            if (std::hypot(dx, dy) < startDistance)
++                return true; // still a tap: keep the cursor where the finger went down
++            if (mSwipeAllowed && std::abs(dy) >= 1.5f * std::abs(dx))
++            {
++                mTouchPending = false;
++                mSwiping = true;
++                mSwipeLastY = mTouchDownY;
++            }
++            else
++            {
++                injectPendingTouchPress(); // a drag: press where it started, then follow the finger
++                return false;
++            }
++        }
++        if (!mSwiping)
++            return false;
++        const int notches = static_cast<int>((static_cast<float>(arg.y) - mSwipeLastY) / notchDistance);
++        if (notches != 0)
++        {
++            mSwipeLastY += notches * notchDistance;
++            mWheelOffset += notches * 120;
++            mMouseWheel += notches * 120;
++            // keep the cursor where the finger went down: the wheel goes to the list there
++            const float uiScale = MWBase::Environment::get().getWindowManager()->getScalingFactor();
++            mGuiCursorX = mTouchDownX / uiScale;
++            mGuiCursorY = mTouchDownY / uiScale;
++            MyGUI::InputManager::getInstance().injectMouseMove(
++                static_cast<int>(mGuiCursorX), static_cast<int>(mGuiCursorY), mMouseWheel);
++        }
++        return true;
++    }
++
++    void MouseManager::injectPendingTouchPress()
++    {
++        mTouchPending = false;
++        const float uiScale = MWBase::Environment::get().getWindowManager()->getScalingFactor();
++        mGuiCursorX = mTouchDownX / uiScale;
++        mGuiCursorY = mTouchDownY / uiScale;
++        MyGUI::InputManager& gui = MyGUI::InputManager::getInstance();
++        gui.injectMouseMove(static_cast<int>(mGuiCursorX), static_cast<int>(mGuiCursorY), mMouseWheel);
++        gui.injectMousePress(static_cast<int>(mGuiCursorX), static_cast<int>(mGuiCursorY), MyGUI::MouseButton::Left);
++        if (MyGUI::Widget* focus = gui.getMouseFocusWidget())
++        {
++            MyGUI::Button* b = focus->castType<MyGUI::Button>(false);
++            if (b && b->getEnabled())
++                MWBase::Environment::get().getWindowManager()->playSound(ESM::RefId::stringRefId("Menu Click"));
++        }
++    }
++
+     void MouseManager::mouseMoved(const SDLUtil::MouseMotionEvent& arg)
+     {
++        if (handleTouchSwipe(arg))
++            return;
++
+         mBindingsManager->mouseMoved(arg);
+ 
+         MWBase::InputManager* input = MWBase::Environment::get().getInputManager();
+@@ -64,7 +131,7 @@ namespace MWInput
+             mGuiCursorX = static_cast<float>(arg.x) / uiScale;
+             mGuiCursorY = static_cast<float>(arg.y) / uiScale;
+ 
+-            mMouseWheel = static_cast<int>(arg.z);
++            mMouseWheel = static_cast<int>(arg.z) + mWheelOffset;
+ 
+             MyGUI::InputManager::getInstance().injectMouseMove(
+                 static_cast<int>(mGuiCursorX), static_cast<int>(mGuiCursorY), mMouseWheel);
+@@ -120,6 +187,21 @@ namespace MWInput
+ 
+     void MouseManager::mouseReleased(const SDL_MouseButtonEvent& arg, Uint8 id)
+     {
++        // RG DS: a tap on the bottom screen (touch panel) while playing opens the map.
++        if (arg.which == SDL_TOUCH_MOUSEID && mTouchTap)
++        {
++            mTouchTap = false;
++            MWBase::WindowManager* wm = MWBase::Environment::get().getWindowManager();
++            if (!wm->isGuiMode() && wm->isAllowed(MWGui::GW_Map)
++                && !MWBase::Environment::get().getInputManager()->controlsDisabled()
++                && MWBase::Environment::get().getStateManager()->getState()
++                    == MWBase::StateManager::State_Running)
++            {
++                wm->pushGuiMode(MWGui::GM_Inventory);
++                wm->setActiveControllerWindow(MWGui::GM_Inventory, 0); // the Map tab
++            }
++            return;
++        }
+         MWBase::Environment::get().getInputManager()->setJoystickLastUsed(false);
+ 
+         if (mBindingsManager->isDetectingBindingState())
+@@ -128,16 +210,31 @@ namespace MWInput
+         }
+         else
+         {
++            const bool touchSwiped = arg.which == SDL_TOUCH_MOUSEID && mSwiping;
++            if (arg.which == SDL_TOUCH_MOUSEID && mTouchPending)
++                injectPendingTouchPress(); // a tap: press now, released just below
+             bool guiMode = MWBase::Environment::get().getWindowManager()->isGuiMode();
+-            guiMode = MyGUI::InputManager::getInstance().injectMouseRelease(static_cast<int>(mGuiCursorX),
+-                          static_cast<int>(mGuiCursorY), SDLUtil::sdlMouseButtonToMyGui(id))
+-                && guiMode;
++            if (!touchSwiped) // after a swipe nothing was pressed
++                guiMode = MyGUI::InputManager::getInstance().injectMouseRelease(static_cast<int>(mGuiCursorX),
++                              static_cast<int>(mGuiCursorY), SDLUtil::sdlMouseButtonToMyGui(id))
++                    && guiMode;
+ 
+             if (mBindingsManager->isDetectingBindingState())
+                 return; // don't allow same mouseup to bind as initiated bind
+ 
+             mBindingsManager->setPlayerControlsEnabled(!guiMode);
+             mBindingsManager->mouseReleased(arg, id);
++
++            mTouchHeld = false;
++            mSwiping = false;
++            // RG DS: a finger lifted from the touch panel leaves the "mouse" where it was, so
++            // the touched widget kept its hover state and tooltip (covering other buttons).
++            // Move the GUI cursor off-screen; the next touch moves it back before pressing.
++            if (arg.which == SDL_TOUCH_MOUSEID && MWBase::Environment::get().getWindowManager()->isGuiMode())
++            {
++                mGuiCursorX = mGuiCursorY = -100.f;
++                MyGUI::InputManager::getInstance().injectMouseMove(-100, -100, static_cast<int>(mMouseWheel));
++            }
+         }
+ 
+         MWBase::Environment::get().getLuaManager()->inputEvent(
+@@ -159,6 +256,47 @@ namespace MWInput
+ 
+     void MouseManager::mousePressed(const SDL_MouseButtonEvent& arg, Uint8 id)
+     {
++        // RG DS: touches while playing don't attack (left button = Use): see mouseReleased.
++        if (arg.which == SDL_TOUCH_MOUSEID && !MWBase::Environment::get().getWindowManager()->isGuiMode())
++        {
++            mTouchTap = true;
++            return;
++        }
++        // RG DS: put the GUI cursor where the finger is (after a touch it was moved off-screen,
++        // and SDL sends no motion for a second tap at the same spot).
++        if (arg.which == SDL_TOUCH_MOUSEID)
++        {
++            const float uiScale = MWBase::Environment::get().getWindowManager()->getScalingFactor();
++            mGuiCursorX = static_cast<float>(arg.x) / uiScale;
++            mGuiCursorY = static_cast<float>(arg.y) / uiScale;
++            for (int i = 0; i < 2; ++i) // twice, as in mouseMoved, to update the focused widget
++                MyGUI::InputManager::getInstance().injectMouseMove(
++                    static_cast<int>(mGuiCursorX), static_cast<int>(mGuiCursorY), mMouseWheel);
++            if (id == SDL_BUTTON_LEFT)
++            {
++                // Hold the press back until we know what the finger does: a tap (pressed and
++                // released on release), a drag (pressed once it moves sideways) or a vertical swipe
++                // (scrolls, never pressed, so nothing under the finger gets selected).
++                mTouchHeld = true;
++                mTouchPending = true;
++                mSwiping = false;
++                mTouchDownX = static_cast<float>(arg.x);
++                mTouchDownY = static_cast<float>(arg.y);
++                // Swipes scroll, except on maps (dragging pans them, the wheel zooms).
++                mSwipeAllowed = true;
++                for (MyGUI::Widget* w = MyGUI::InputManager::getInstance().getMouseFocusWidget(); w;
++                     w = w->getParent())
++                {
++                    const std::string& name = w->getName();
++                    if (name.ends_with("LocalMap") || name.ends_with("GlobalMap"))
++                        mSwipeAllowed = false;
++                }
++                MWBase::Environment::get().getInputManager()->setJoystickLastUsed(false);
++                MWBase::Environment::get().getWindowManager()->setCursorActive(true);
++                mBindingsManager->setPlayerControlsEnabled(false);
++                return;
++            }
++        }
+         MWBase::InputManager* input = MWBase::Environment::get().getInputManager();
+         input->setJoystickLastUsed(false);
+         bool guiMode = false;
+diff --git a/apps/openmw/mwinput/mousemanager.hpp b/apps/openmw/mwinput/mousemanager.hpp
+index 323703b..966c1b1 100644
+--- a/apps/openmw/mwinput/mousemanager.hpp
++++ b/apps/openmw/mwinput/mousemanager.hpp
+@@ -48,6 +48,17 @@ namespace MWInput
+         float mGuiCursorY;
+         int mMouseWheel;
+         bool mMouseLookEnabled;
++        bool mTouchTap = false; // RG DS: a touch went down while playing
++        // RG DS: swiping a finger up/down over a menu scrolls it (as mouse wheel notches at the
++        // spot where the finger went down; maps keep panning by drag instead).
++        bool mTouchHeld = false;
++        bool mSwipeAllowed = false;
++        bool mSwiping = false;
++        bool mTouchPending = false; // touch down, not yet passed to the GUI (tap, drag or swipe?)
++        void injectPendingTouchPress();
++        float mTouchDownX = 0.f, mTouchDownY = 0.f, mSwipeLastY = 0.f;
++        int mWheelOffset = 0; // wheel notches added by swipes, on top of the device's own wheel
++        bool handleTouchSwipe(const SDLUtil::MouseMotionEvent& arg);
+         bool mGuiCursorEnabled;
+         float mLastWarpX;
+         float mLastWarpY;
+diff --git a/components/CMakeLists.txt b/components/CMakeLists.txt
+index a2131b8..528da58 100644
+--- a/components/CMakeLists.txt
++++ b/components/CMakeLists.txt
+@@ -336,7 +336,7 @@ add_component_dir (compiler
+ 
+ add_component_dir (interpreter
+     context controlopcodes genericopcodes installopcodes interpreter localopcodes mathopcodes
+-    miscopcodes opcodes program runtime types defines
++    miscopcodes opcodes program runtime types defines rgdstexts
+     )
+ 
+ add_component_dir (translation
+@@ -365,6 +365,7 @@ add_component_dir (fontloader
+     )
+ 
+ add_component_dir (sdlutil
++    bottomscreen
+     events
+     gl4esinit
+     imagetosurface
+diff --git a/components/myguiplatform/myguirendermanager.cpp b/components/myguiplatform/myguirendermanager.cpp
+index de54119..32df85c 100644
+--- a/components/myguiplatform/myguirendermanager.cpp
++++ b/components/myguiplatform/myguirendermanager.cpp
+@@ -1,8 +1,14 @@
+ #include "myguirendermanager.hpp"
+ 
++#include <MyGUI_LayerManager.h>
++#include <MyGUI_OverlappedLayer.h>
++#include <MyGUI_SharedLayer.h>
+ #include <MyGUI_Timer.h>
+ 
++#include <osg/Camera>
+ #include <osg/Drawable>
++#include <osg/FrameBufferObject>
++#include <osg/GLExtensions>
+ #include <osg/TexMat>
+ #include <osg/Texture2D>
+ 
+@@ -11,6 +17,7 @@
+ #include <osgGA/GUIEventHandler>
+ 
+ #include <components/resource/imagemanager.hpp>
++#include <components/sdlutil/bottomscreen.hpp>
+ #include <components/sceneutil/nodecallback.hpp>
+ #include <components/shader/shadermanager.hpp>
+ 
+@@ -42,11 +49,65 @@
+ 
+ namespace MyGUIPlatform
+ {
++    namespace
++    {
++        // Draw thread: the bottom camera's stage is being drawn onto the bottom screen.
++        bool sBottomDrawing = false;
++        GLint sBottomSavedFbo = 0;
++
++        // Initial draw callback of the bottom camera: switch to the bottom surface,
++        // bind the default framebuffer and clear it (the camera itself clears nothing,
++        // so nothing is cleared on the top screen if the switch fails).
++        struct BottomBegin : public osg::Camera::DrawCallback
++        {
++            void operator()(osg::RenderInfo& renderInfo) const override
++            {
++                sBottomDrawing = SDLUtil::BottomScreen::begin();
++                if (!sBottomDrawing)
++                    return;
++                osg::GLExtensions* ext = renderInfo.getState()->get<osg::GLExtensions>();
++                sBottomSavedFbo = 0;
++                glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &sBottomSavedFbo);
++                if (sBottomSavedFbo != 0)
++                    ext->glBindFramebuffer(GL_FRAMEBUFFER_EXT, 0);
++                GLfloat clearColor[4];
++                GLboolean colorMask[4];
++                glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
++                glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
++                const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++                if (scissor)
++                    glDisable(GL_SCISSOR_TEST);
++                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++                glClearColor(0.f, 0.f, 0.f, 1.f);
++                glClear(GL_COLOR_BUFFER_BIT);
++                glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
++                glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
++                if (scissor)
++                    glEnable(GL_SCISSOR_TEST);
++            }
++        };
++
++        // Final draw callback: present the bottom screen and return to the game window.
++        struct BottomEnd : public osg::Camera::DrawCallback
++        {
++            void operator()(osg::RenderInfo& renderInfo) const override
++            {
++                if (!sBottomDrawing)
++                    return;
++                sBottomDrawing = false;
++                SDLUtil::BottomScreen::end();
++                if (sBottomSavedFbo != 0)
++                    renderInfo.getState()->get<osg::GLExtensions>()->glBindFramebuffer(
++                        GL_FRAMEBUFFER_EXT, sBottomSavedFbo);
++            }
++        };
++    }
+ 
+     class Drawable : public osg::Drawable
+     {
+         MyGUIPlatform::RenderManager* mParent;
+         osg::ref_ptr<osg::StateSet> mStateSet;
++        bool mBottom = false;
+ 
+     public:
+         // Stage 0: update widget animations and controllers. Run during the Update traversal.
+@@ -89,6 +150,11 @@ namespace MyGUIPlatform
+         {
+             osg::State* state = renderInfo.getState();
+ 
++            mReadFrom = (mReadFrom + 1) % sNumBuffers;
++            // Never draw the bottom screen's batches onto the top screen.
++            if (mBottom && !sBottomDrawing)
++                return;
++
+             state->pushStateSet(mStateSet);
+             state->apply();
+ 
+@@ -98,7 +164,6 @@ namespace MyGUIPlatform
+             glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+             glEnableClientState(GL_COLOR_ARRAY);
+ 
+-            mReadFrom = (mReadFrom + 1) % sNumBuffers;
+             const std::vector<Batch>& vec = mBatchVector[mReadFrom];
+             for (std::vector<Batch>::const_iterator it = vec.begin(); it != vec.end(); ++it)
+             {
+@@ -162,20 +227,25 @@ namespace MyGUIPlatform
+         }
+ 
+     public:
+-        Drawable(MyGUIPlatform::RenderManager* parent = nullptr)
++        Drawable(MyGUIPlatform::RenderManager* parent = nullptr, bool bottom = false)
+             : mParent(parent)
++            , mBottom(bottom)
+             , mWriteTo(0)
+             , mReadFrom(0)
+         {
+             setSupportsDisplayList(false);
+ 
+-            osg::ref_ptr<CollectDrawCalls> collectDrawCalls = new CollectDrawCalls;
+-            collectDrawCalls->setRenderManager(mParent);
+-            setCullCallback(collectDrawCalls);
++            // The bottom drawable is filled by the main one's callbacks.
++            if (!bottom)
++            {
++                osg::ref_ptr<CollectDrawCalls> collectDrawCalls = new CollectDrawCalls;
++                collectDrawCalls->setRenderManager(mParent);
++                setCullCallback(collectDrawCalls);
+ 
+-            osg::ref_ptr<FrameUpdate> frameUpdate = new FrameUpdate;
+-            frameUpdate->setRenderManager(mParent);
+-            setUpdateCallback(frameUpdate);
++                osg::ref_ptr<FrameUpdate> frameUpdate = new FrameUpdate;
++                frameUpdate->setRenderManager(mParent);
++                setUpdateCallback(frameUpdate);
++            }
+ 
+             mStateSet = new osg::StateSet;
+             mStateSet->setTextureMode(0, GL_TEXTURE_2D, osg::StateAttribute::ON);
+@@ -192,6 +262,7 @@ namespace MyGUIPlatform
+             : osg::Drawable(copy, copyop)
+             , mParent(copy.mParent)
+             , mStateSet(copy.mStateSet)
++            , mBottom(copy.mBottom)
+             , mWriteTo(0)
+             , mReadFrom(0)
+             , mDummyTexture(copy.mDummyTexture)
+@@ -343,6 +414,27 @@ namespace MyGUIPlatform
+         return mBuffer[mCurrentBuffer];
+     }
+ 
++    // Render target for the bottom-screen layers: batches go to the bottom drawable.
++    class BottomTarget : public MyGUI::IRenderTarget
++    {
++        RenderManager* mParent;
++        Drawable* mDrawable;
++
++    public:
++        BottomTarget(RenderManager* parent, Drawable* drawable)
++            : mParent(parent)
++            , mDrawable(drawable)
++        {
++        }
++        void begin() override {}
++        void end() override {}
++        void doRender(MyGUI::IVertexBuffer* buffer, MyGUI::ITexture* texture, size_t count) override
++        {
++            mParent->doRenderTo(mDrawable, buffer, texture, count);
++        }
++        const MyGUI::RenderTargetInfo& getInfo() const override { return mParent->getInfo(); }
++    };
++
+     // ---------------------------------------------------------------------------
+ 
+     RenderManager::RenderManager(
+@@ -397,6 +489,27 @@ namespace MyGUIPlatform
+         mGuiRoot = camera;
+         mSceneRoot->addChild(mGuiRoot.get());
+ 
++        if (SDLUtil::BottomScreen::usable())
++        {
++            mBottomDrawable = new Drawable(this, true);
++            mBottomDrawable->setCullingActive(false);
++            mBottomTarget = std::make_unique<BottomTarget>(this, mBottomDrawable.get());
++
++            mBottomCamera = new osg::Camera();
++            mBottomCamera->setReferenceFrame(osg::Transform::ABSOLUTE_RF);
++            mBottomCamera->setProjectionResizePolicy(osg::Camera::FIXED);
++            mBottomCamera->setProjectionMatrix(osg::Matrix::identity());
++            mBottomCamera->setViewMatrix(osg::Matrix::identity());
++            // After everything else, the GUI included: the top screen is finished then.
++            mBottomCamera->setRenderOrder(osg::Camera::POST_RENDER, 1000);
++            mBottomCamera->setClearMask(GL_NONE);
++            mBottomCamera->setInitialDrawCallback(new BottomBegin);
++            mBottomCamera->setFinalDrawCallback(new BottomEnd);
++            mBottomCamera->setNodeMask(0);
++            mBottomCamera->addChild(mBottomDrawable.get());
++            mSceneRoot->addChild(mBottomCamera.get());
++        }
++
+         osg::ref_ptr<osg::Viewport> vp = mViewer->getCamera()->getViewport();
+         setViewSize(static_cast<int>(vp->width()), static_cast<int>(vp->height()));
+ 
+@@ -408,6 +521,11 @@ namespace MyGUIPlatform
+     {
+         mGuiRoot->removeChildren(0, mGuiRoot->getNumChildren());
+         mSceneRoot->removeChild(mGuiRoot);
++        if (mBottomCamera)
++        {
++            mBottomCamera->removeChildren(0, mBottomCamera->getNumChildren());
++            mSceneRoot->removeChild(mBottomCamera);
++        }
+     }
+ 
+     void RenderManager::enableShaders(Shader::ShaderManager& shaderManager)
+@@ -416,6 +534,11 @@ namespace MyGUIPlatform
+ 
+         mDrawable->getDrawableStateSet()->setAttributeAndModes(program, osg::StateAttribute::ON);
+         mDrawable->getDrawableStateSet()->addUniform(new osg::Uniform("diffuseMap", 0));
++        if (mBottomDrawable)
++        {
++            mBottomDrawable->getDrawableStateSet()->setAttributeAndModes(program, osg::StateAttribute::ON);
++            mBottomDrawable->getDrawableStateSet()->addUniform(new osg::Uniform("diffuseMap", 0));
++        }
+     }
+ 
+     MyGUI::IVertexBuffer* RenderManager::createVertexBuffer()
+@@ -436,6 +559,11 @@ namespace MyGUIPlatform
+     }
+ 
+     void RenderManager::doRender(MyGUI::IVertexBuffer* buffer, MyGUI::ITexture* texture, size_t count)
++    {
++        doRenderTo(mDrawable.get(), buffer, texture, count);
++    }
++
++    void RenderManager::doRenderTo(Drawable* drawable, MyGUI::IVertexBuffer* buffer, MyGUI::ITexture* texture, size_t count)
+     {
+         Drawable::Batch batch;
+         batch.mVertexCount = count;
+@@ -447,14 +575,14 @@ namespace MyGUIPlatform
+         {
+             batch.mTexture = osgtexture->getTexture();
+             if (batch.mTexture->getDataVariance() == osg::Object::DYNAMIC)
+-                mDrawable->setDataVariance(osg::Object::DYNAMIC); // only for this frame, reset in begin()
++                drawable->setDataVariance(osg::Object::DYNAMIC); // only for this frame, reset in begin()
+             if (!mInjectState && osgtexture->getInjectState())
+                 batch.mStateSet = osgtexture->getInjectState();
+         }
+         if (mInjectState)
+             batch.mStateSet = mInjectState;
+ 
+-        mDrawable->addBatch(batch);
++        drawable->addBatch(batch);
+     }
+ 
+     void RenderManager::setInjectState(osg::StateSet* stateSet)
+@@ -474,12 +602,104 @@ namespace MyGUIPlatform
+         onFrameEvent(static_cast<float>(static_cast<double>(time) / 1000));
+ 
+         lastLime = nowTime;
++
++        if (mBottomCamera)
++        {
++            // Every updateInterval() frames, redraw the bottom screen if its layer changed
++            // (the map moved, the player arrow turned, a map texture arrived), and at least
++            // every 30 such slots, as map textures can be re-rendered in place.
++            // Menus on the bottom screen are checked every frame (the game is paused then).
++            mBottomThisFrame = false;
++            const unsigned int interval
++                = mMenusOnBottom ? 1u : static_cast<unsigned int>(SDLUtil::BottomScreen::updateInterval());
++            if (SDLUtil::BottomScreen::usable() && (++mBottomCounter % interval) == 0)
++            {
++                mBottomThisFrame = mBottomUpdate || bottomLayerChanged() || ++mBottomIdleSlots >= 30;
++                if (mBottomThisFrame)
++                    mBottomIdleSlots = 0;
++            }
++            mBottomCamera->setNodeMask(mBottomThisFrame ? ~0u : 0u);
++        }
++    }
++
++    bool RenderManager::isBottomLayer(const std::string& name) const
++    {
++        if (name == sBottomLayer)
++            return true;
++        if (!mMenusOnBottom)
++            return false;
++        return name == "Windows" || name == "Modal" || name == "JournalBooks" || name == "DragAndDrop"
++            || name == "Popup" || name == "ControllerButtons" || name == "Pointer" || name == "MainMenu"
++            || name == "Settings";
++    }
++
++    void RenderManager::setMenusOnBottom(bool onBottom)
++    {
++        if (onBottom == mMenusOnBottom || !mBottomCamera)
++            return;
++        mMenusOnBottom = onBottom;
++        // Layers changed screens: rebuild both.
++        mUpdate = true;
++        mBottomUpdate = true;
++    }
++
++    bool RenderManager::bottomLayerChanged()
++    {
++        MyGUI::LayerManager* layers = MyGUI::LayerManager::getInstancePtr();
++        if (!layers)
++            return true;
++        MyGUI::LayerManager::EnumeratorLayer it = layers->getEnumerator();
++        while (it.next())
++        {
++            MyGUI::ILayer* layer = it.current();
++            if (!isBottomLayer(layer->getName()))
++                continue;
++            // SharedLayer::isOutOfDate() dereferences its child node, which exists only once
++            // a widget is on the layer.
++            if (layer->getLayerNodeCount() == 0)
++                continue;
++            if (auto* shared = dynamic_cast<MyGUI::SharedLayer*>(layer))
++            {
++                if (shared->isOutOfDate())
++                    return true;
++            }
++            else if (auto* overlapped = dynamic_cast<MyGUI::OverlappedLayer*>(layer))
++            {
++                if (overlapped->isOutOfDate())
++                    return true;
++            }
++            else
++                return true; // other layer types: assume changed
++        }
++        return false;
+     }
+ 
+     void RenderManager::collectDrawCalls()
+     {
+         begin();
+-        onRenderToTarget(this, mUpdate);
++        MyGUI::LayerManager* layers = MyGUI::LayerManager::getInstancePtr();
++        if (!mBottomDrawable || !layers)
++            onRenderToTarget(this, mUpdate);
++        else
++        {
++            if (mBottomThisFrame)
++            {
++                mBottomDrawable->clear();
++                mBottomDrawable->setDataVariance(osg::Object::STATIC);
++            }
++            MyGUI::LayerManager::EnumeratorLayer layer = layers->getEnumerator();
++            while (layer.next())
++            {
++                if (!isBottomLayer(layer->getName()))
++                    layer->renderToTarget(this, mUpdate);
++                else if (mBottomThisFrame)
++                    layer->renderToTarget(mBottomTarget.get(), mUpdate || mBottomUpdate);
++            }
++            if (mBottomThisFrame)
++                mBottomUpdate = false;
++            else if (mUpdate)
++                mBottomUpdate = true;
++        }
+         end();
+ 
+         mUpdate = false;
+@@ -493,6 +713,8 @@ namespace MyGUIPlatform
+             height = 1;
+ 
+         mGuiRoot->setViewport(0, 0, width, height);
++        if (mBottomCamera)
++            mBottomCamera->setViewport(0, 0, width, height);
+ 
+         mViewSize.set(static_cast<int>(width * mInvScalingFactor), static_cast<int>(height * mInvScalingFactor));
+ 
+diff --git a/components/myguiplatform/myguirendermanager.hpp b/components/myguiplatform/myguirendermanager.hpp
+index df0bb7d..4704793 100644
+--- a/components/myguiplatform/myguirendermanager.hpp
++++ b/components/myguiplatform/myguirendermanager.hpp
+@@ -3,6 +3,9 @@
+ 
+ #include <MyGUI_RenderManager.h>
+ 
++#include <memory>
++#include <string>
++
+ #include <osg/ref_ptr>
+ 
+ namespace Resource
+@@ -56,7 +59,27 @@ namespace MyGUIPlatform
+ 
+         osg::StateSet* mInjectState;
+ 
++        // The RG DS bottom screen: layers named sBottomLayer are drawn by a second
++        // camera onto SDLUtil::BottomScreen, every BottomScreen::updateInterval() frames.
++        osg::ref_ptr<Drawable> mBottomDrawable;
++        osg::ref_ptr<osg::Camera> mBottomCamera;
++        std::unique_ptr<MyGUI::IRenderTarget> mBottomTarget;
++        bool mBottomThisFrame = false;
++        bool mBottomUpdate = true;
++        unsigned int mBottomCounter = 0;
++        unsigned int mBottomIdleSlots = 0;
++        bool mMenusOnBottom = false;
++        bool bottomLayerChanged();
++        bool isBottomLayer(const std::string& name) const;
++
+     public:
++        static constexpr const char* sBottomLayer = "BottomMap";
++        bool hasBottomScreen() const { return mBottomCamera != nullptr; }
++        // While true, the menu layers (windows, dialogs, books, tooltips, drag and
++        // drop, controller button bar, cursor) are drawn on the bottom screen too.
++        void setMenusOnBottom(bool onBottom);
++        void doRenderTo(Drawable* drawable, MyGUI::IVertexBuffer* buffer, MyGUI::ITexture* texture, size_t count);
++
+         RenderManager(osgViewer::Viewer* viewer, osg::Group* sceneroot, Resource::ImageManager* imageManager,
+             float scalingFactor);
+         virtual ~RenderManager();
+diff --git a/components/sdlutil/sdlinputwrapper.cpp b/components/sdlutil/sdlinputwrapper.cpp
+index 8bb802b..730566a 100644
+--- a/components/sdlutil/sdlinputwrapper.cpp
++++ b/components/sdlutil/sdlinputwrapper.cpp
+@@ -88,6 +88,13 @@ namespace SDLUtil
+             if (evt.type > SDL_SYSWMEVENT && evt.type < SDL_KEYDOWN)
+                 continue;
+ #endif
++            // RG DS: the bottom screen's touch panel arrives as mouse events (SDL_TOUCH_MOUSEID)
++            // at bottom-screen coordinates. They drive the menus shown there; while playing a
++            // finger moving would turn the camera, so ignore its motion then (taps are handled
++            // by MWInput::MouseManager: they open the map instead of attacking).
++            if (mWantRelative && evt.type == SDL_MOUSEMOTION && evt.motion.which == SDL_TOUCH_MOUSEID)
++                continue;
++
+             switch (evt.type)
+             {
+                 case SDL_MOUSEMOTION:
+@@ -243,6 +250,9 @@ namespace SDLUtil
+ 
+     void InputWrapper::handleWindowEvent(const SDL_Event& evt)
+     {
++        // Events of other windows (the RG DS bottom-screen window) are not ours.
++        if (evt.window.windowID != SDL_GetWindowID(mSDLWindow))
++            return;
+         switch (evt.window.event)
+         {
+             case SDL_WINDOWEVENT_ENTER:
+@@ -429,6 +439,8 @@ namespace SDLUtil
+             packEvt.xrel = evt.motion.xrel * mScaleX;
+             packEvt.yrel = evt.motion.yrel * mScaleY;
+             packEvt.type = SDL_MOUSEMOTION;
++            packEvt.which = evt.motion.which; // RG DS: touch (SDL_TOUCH_MOUSEID) or mouse
++            packEvt.state = evt.motion.state;
+             if (mFirstMouseMove)
+             {
+                 // first event should be treated as non-relative, since there's no point of reference
+diff --git a/files/data/CMakeLists.txt b/files/data/CMakeLists.txt
+index 4b1b9e0..cbec3e1 100644
+--- a/files/data/CMakeLists.txt
++++ b/files/data/CMakeLists.txt
+@@ -198,6 +198,7 @@ set(BUILTIN_DATA_FILES
+     mygui/openmw_hud_box.skin.xml
+     mygui/openmw_hud_energybar.skin.xml
+     mygui/openmw_hud.layout
++    mygui/openmw_bottom_map.layout
+     mygui/openmw_infobox.layout
+     mygui/openmw_interactive_messagebox.layout
+     mygui/openmw_interactive_messagebox_notransp.layout
+diff --git a/files/data/mygui/openmw_layers.xml b/files/data/mygui/openmw_layers.xml
+index f2eed48..f080278 100644
+--- a/files/data/mygui/openmw_layers.xml
++++ b/files/data/mygui/openmw_layers.xml
+@@ -25,4 +25,6 @@
+     <Layer name="Video" overlapped="false" pick="true"/>
+     <Layer name="InputBlocker" overlapped="false" pick="true"/>
+     <Layer name="Pointer" overlapped="false" pick="false"/>
++    <!-- RG DS bottom screen (drawn there by MyGUIPlatform::RenderManager) -->
++    <Layer name="BottomMap" overlapped="false" pick="false"/>
+ </MyGUI>
+diff --git a/components/sdlutil/bottomscreen.hpp b/components/sdlutil/bottomscreen.hpp
+new file mode 100644
+index 0000000..6a9a997
+--- /dev/null
++++ b/components/sdlutil/bottomscreen.hpp
+@@ -0,0 +1,29 @@
++#ifndef OPENMW_COMPONENTS_SDLUTIL_BOTTOMSCREEN_H
++#define OPENMW_COMPONENTS_SDLUTIL_BOTTOMSCREEN_H
++
++struct SDL_Window;
++
++// A second screen (the RG DS's bottom panel) drawn with the game's own GL context.
++//
++// open() creates a fullscreen Wayland window on the display the game window is not
++// on. On the draw thread, begin() makes the context current on that window's EGL
++// surface and clears it; end() presents it and makes the game window current again.
++// Everything drawn in between (by OSG, with its normal state tracking: GL state
++// belongs to the context, not to the surface) lands on the bottom screen.
++//
++// OPENMW_BOTTOM_SCREEN=0 disables it. OPENMW_BOTTOM_SHOT=1 makes end() write
++// /tmp/openmw-bottom.ppm whenever /tmp/openmw-bottom.request exists (for tests).
++namespace SDLUtil::BottomScreen
++{
++    // Main thread, after the game window exists. Returns whether the bottom screen is available.
++    bool open(SDL_Window* gameWindow);
++    // Whether open() succeeded and the draw thread has not given up on the surface.
++    bool usable();
++    // Draw thread. Returns false (and draws must not happen) if the surface can't be used.
++    bool begin();
++    void end();
++    // How many game frames per bottom-screen update (OPENMW_BOTTOM_EVERY, default 3).
++    int updateInterval();
++}
++
++#endif
+diff --git a/components/sdlutil/bottomscreen.cpp b/components/sdlutil/bottomscreen.cpp
+new file mode 100644
+index 0000000..2d1edfe
+--- /dev/null
++++ b/components/sdlutil/bottomscreen.cpp
+@@ -0,0 +1,231 @@
++#include "bottomscreen.hpp"
++
++#include <SDL.h>
++#include <SDL_syswm.h>
++
++#include <components/debug/debuglog.hpp>
++
++#include <osg/GL>
++
++#include <dlfcn.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace
++{
++    // EGL without its headers: the functions are looked up at runtime, so OpenMW
++    // doesn't link libEGL itself (SDL loads it).
++    using EGLDisplay = void*;
++    using EGLSurface = void*;
++    using EGLContext = void*;
++    using EGLConfig = void*;
++    using EGLint = int32_t;
++    using EGLBoolean = unsigned int;
++    constexpr EGLint EGL_NONE = 0x3038;
++    constexpr EGLint EGL_CONFIG_ID = 0x3028;
++    constexpr EGLint EGL_DRAW = 0x3059;
++
++    struct Egl
++    {
++        EGLBoolean (*MakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = nullptr;
++        EGLBoolean (*SwapBuffers)(EGLDisplay, EGLSurface) = nullptr;
++        EGLBoolean (*SwapInterval)(EGLDisplay, EGLint) = nullptr;
++        EGLSurface (*CreateWindowSurface)(EGLDisplay, EGLConfig, void*, const EGLint*) = nullptr;
++        EGLDisplay (*GetCurrentDisplay)() = nullptr;
++        EGLSurface (*GetCurrentSurface)(EGLint) = nullptr;
++        EGLContext (*GetCurrentContext)() = nullptr;
++        EGLBoolean (*QueryContext)(EGLDisplay, EGLContext, EGLint, EGLint*) = nullptr;
++        EGLBoolean (*ChooseConfig)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*) = nullptr;
++        EGLint (*GetError)() = nullptr;
++    };
++
++    Egl egl;
++    SDL_Window* sWindow = nullptr;
++    void* sEglWindow = nullptr; // wl_egl_window*
++    bool sBroken = false;
++
++    // draw thread only
++    EGLDisplay sDisplay = nullptr;
++    EGLSurface sTopSurface = nullptr;
++    EGLSurface sBottomSurface = nullptr;
++    EGLContext sContext = nullptr;
++    bool sActive = false;
++    bool sShots = false;
++    int sWidth = 1024, sHeight = 768;
++
++    template <class F>
++    bool load(void* lib, F& f, const char* name)
++    {
++        f = reinterpret_cast<F>(dlsym(lib, name));
++        if (!f)
++            Log(Debug::Warning) << "Bottom screen: " << name << " not found";
++        return f != nullptr;
++    }
++
++    void writeShot(int w, int h)
++    {
++        std::vector<unsigned char> px(static_cast<size_t>(w) * h * 4);
++        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
++        FILE* f = std::fopen("/tmp/openmw-bottom.ppm", "wb");
++        if (!f)
++            return;
++        std::fprintf(f, "P6\n%d %d\n255\n", w, h);
++        for (int y = h - 1; y >= 0; --y)
++            for (int x = 0; x < w; ++x)
++                std::fwrite(&px[(static_cast<size_t>(y) * w + x) * 4], 1, 3, f);
++        std::fclose(f);
++        Log(Debug::Info) << "Bottom screen: wrote /tmp/openmw-bottom.ppm";
++    }
++}
++
++namespace SDLUtil::BottomScreen
++{
++    bool open(SDL_Window* gameWindow)
++    {
++        const char* env = std::getenv("OPENMW_BOTTOM_SCREEN");
++        if (env && !std::strcmp(env, "0"))
++            return false;
++        const int displays = SDL_GetNumVideoDisplays();
++        if (displays < 2)
++            return false;
++        const int top = SDL_GetWindowDisplayIndex(gameWindow);
++        const int bottom = top == 0 ? 1 : 0;
++
++        void* libEgl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
++        void* libWlEgl = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_GLOBAL);
++        if (!libEgl || !libWlEgl)
++        {
++            Log(Debug::Warning) << "Bottom screen: libEGL or libwayland-egl not found";
++            return false;
++        }
++        void* (*wlEglWindowCreate)(void*, int, int) = nullptr;
++        bool ok = load(libWlEgl, wlEglWindowCreate, "wl_egl_window_create");
++        ok &= load(libEgl, egl.MakeCurrent, "eglMakeCurrent");
++        ok &= load(libEgl, egl.SwapBuffers, "eglSwapBuffers");
++        ok &= load(libEgl, egl.SwapInterval, "eglSwapInterval");
++        ok &= load(libEgl, egl.CreateWindowSurface, "eglCreateWindowSurface");
++        ok &= load(libEgl, egl.GetCurrentDisplay, "eglGetCurrentDisplay");
++        ok &= load(libEgl, egl.GetCurrentSurface, "eglGetCurrentSurface");
++        ok &= load(libEgl, egl.GetCurrentContext, "eglGetCurrentContext");
++        ok &= load(libEgl, egl.QueryContext, "eglQueryContext");
++        ok &= load(libEgl, egl.ChooseConfig, "eglChooseConfig");
++        ok &= load(libEgl, egl.GetError, "eglGetError");
++        if (!ok)
++            return false;
++
++        sWindow = SDL_CreateWindow("OpenMW (map)", SDL_WINDOWPOS_UNDEFINED_DISPLAY(bottom),
++            SDL_WINDOWPOS_UNDEFINED_DISPLAY(bottom), 1024, 768, SDL_WINDOW_FULLSCREEN_DESKTOP);
++        if (!sWindow)
++        {
++            Log(Debug::Warning) << "Bottom screen: window failed: " << SDL_GetError();
++            return false;
++        }
++        for (int i = 0; i < 20; ++i)
++        {
++            SDL_PumpEvents();
++            SDL_Delay(10);
++        }
++        SDL_SysWMinfo wm;
++        SDL_VERSION(&wm.version);
++        if (!SDL_GetWindowWMInfo(sWindow, &wm) || wm.subsystem != SDL_SYSWM_WAYLAND)
++        {
++            Log(Debug::Warning) << "Bottom screen: not a Wayland window";
++            SDL_DestroyWindow(sWindow);
++            sWindow = nullptr;
++            return false;
++        }
++        int w, h;
++        SDL_GetWindowSize(sWindow, &w, &h);
++        sWidth = w;
++        sHeight = h;
++        sEglWindow = wlEglWindowCreate(wm.info.wl.surface, w, h);
++        // Give the keyboard focus back to the game window.
++        SDL_RaiseWindow(gameWindow);
++        sShots = std::getenv("OPENMW_BOTTOM_SHOT") && !std::strcmp(std::getenv("OPENMW_BOTTOM_SHOT"), "1");
++        Log(Debug::Info) << "Bottom screen: " << w << "x" << h << " window on display " << bottom << " (game on "
++                         << top << "), updated every " << updateInterval() << " frames";
++        return sEglWindow != nullptr;
++    }
++
++    bool usable()
++    {
++        return sEglWindow && !sBroken;
++    }
++
++    int updateInterval()
++    {
++        static const int every = [] {
++            const char* e = std::getenv("OPENMW_BOTTOM_EVERY");
++            return e && std::atoi(e) > 0 ? std::atoi(e) : 3;
++        }();
++        return every;
++    }
++
++    bool begin()
++    {
++        if (!usable())
++            return false;
++        sDisplay = egl.GetCurrentDisplay();
++        sContext = egl.GetCurrentContext();
++        sTopSurface = egl.GetCurrentSurface(EGL_DRAW);
++        if (!sContext || !sTopSurface)
++        {
++            Log(Debug::Warning) << "Bottom screen: no current EGL context";
++            sBroken = true;
++            return false;
++        }
++        if (!sBottomSurface)
++        {
++            EGLint configId = 0, count = 0;
++            EGLConfig config = nullptr;
++            egl.QueryContext(sDisplay, sContext, EGL_CONFIG_ID, &configId);
++            const EGLint attribs[] = { EGL_CONFIG_ID, configId, EGL_NONE };
++            if (!egl.ChooseConfig(sDisplay, attribs, &config, 1, &count) || count < 1)
++            {
++                Log(Debug::Warning) << "Bottom screen: no EGL config " << configId;
++                sBroken = true;
++                return false;
++            }
++            sBottomSurface = egl.CreateWindowSurface(sDisplay, config, sEglWindow, nullptr);
++            if (!sBottomSurface)
++            {
++                Log(Debug::Warning) << "Bottom screen: EGL surface failed, error 0x" << std::hex << egl.GetError();
++                sBroken = true;
++                return false;
++            }
++            if (!egl.MakeCurrent(sDisplay, sBottomSurface, sBottomSurface, sContext))
++            {
++                sBroken = true;
++                return false;
++            }
++            egl.SwapInterval(sDisplay, 0); // the bottom screen must not hold up the top one
++            Log(Debug::Info) << "Bottom screen: EGL surface ready";
++        }
++        else if (!egl.MakeCurrent(sDisplay, sBottomSurface, sBottomSurface, sContext))
++        {
++            Log(Debug::Warning) << "Bottom screen: eglMakeCurrent failed, error 0x" << std::hex << egl.GetError();
++            sBroken = true;
++            return false;
++        }
++        sActive = true;
++        return true;
++    }
++
++    void end()
++    {
++        if (!sActive)
++            return;
++        sActive = false;
++        if (sShots && access("/tmp/openmw-bottom.request", F_OK) == 0)
++        {
++            writeShot(sWidth, sHeight);
++            unlink("/tmp/openmw-bottom.request");
++        }
++        egl.SwapBuffers(sDisplay, sBottomSurface);
++        egl.MakeCurrent(sDisplay, sTopSurface, sTopSurface, sContext);
++    }
++}
+diff --git a/files/data/mygui/openmw_bottom_map.layout b/files/data/mygui/openmw_bottom_map.layout
+new file mode 100644
+index 0000000..bd0dd1a
+--- /dev/null
++++ b/files/data/mygui/openmw_bottom_map.layout
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="UTF-8"?>
++
++<!-- RG DS bottom screen: the local map, full screen, centred on the player. -->
++<MyGUI type="Layout">
++    <Widget type="Widget" skin="" layer="BottomMap" position="0 0 1024 768" align="Stretch" name="_Main">
++        <Widget type="ScrollView" skin="MW_MapView" position_real="0 0 1 1" align="Stretch" name="LocalMap">
++            <Widget type="ImageBox" skin="RotatingSkin" position="0 0 32 32" align="Top Left" name="Compass">
++                <Property key="ImageTexture" value="textures\compass.dds"/>
++            </Widget>
++        </Widget>
++    </Widget>
++</MyGUI>

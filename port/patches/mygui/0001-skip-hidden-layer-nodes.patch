@@ -1,0 +1,64 @@
+diff --git a/MyGUIEngine/include/MyGUI_LayerNode.h b/MyGUIEngine/include/MyGUI_LayerNode.h
+index df098c0..1a7430a 100644
+--- a/MyGUIEngine/include/MyGUI_LayerNode.h
++++ b/MyGUIEngine/include/MyGUI_LayerNode.h
+@@ -92,6 +92,8 @@ namespace MyGUI
+ 		ILayerNode* mParent;
+ 		ILayer* mLayer;
+ 		bool mOutOfDate{false};
++		// rgds: own render items were skipped last frame because every attached widget was hidden
++		bool mHiddenLastFrame{false};
+ 		bool mOutOfDateCompression{false};
+ 		float mDepth{0.0f};
+ 	};
+diff --git a/MyGUIEngine/src/MyGUI_LayerNode.cpp b/MyGUIEngine/src/MyGUI_LayerNode.cpp
+index 24b854e..6cfaa29 100644
+--- a/MyGUIEngine/src/MyGUI_LayerNode.cpp
++++ b/MyGUIEngine/src/MyGUI_LayerNode.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "MyGUI_Precompiled.h"
+ #include "MyGUI_LayerNode.h"
++#include "MyGUI_Widget.h"
+ #include "MyGUI_ILayerItem.h"
+ #include "MyGUI_ITexture.h"
+ #include "MyGUI_ISubWidget.h"
+@@ -89,12 +90,33 @@ namespace MyGUI
+ 			mOutOfDateCompression = false;
+ 		}
+ 
+-		// сначала отрисовываем свое
+-		for (auto& firstRenderItem : mFirstRenderItems)
+-			firstRenderItem->renderToTarget(_target, _update);
++		// rgds: a node whose attached widgets are all hidden draws nothing, but walking its
++		// render items every frame (hidden windows, map markers, item grids...) is costly.
++		// Skip them, and rebuild them all once the node is visible again.
++		bool hidden = !mLayerItems.empty();
++		for (const auto& item : mLayerItems)
++		{
++			const Widget* widget = dynamic_cast<const Widget*>(item);
++			if (widget == nullptr || widget->getInheritedVisible())
++			{
++				hidden = false;
++				break;
++			}
++		}
++		if (!hidden)
++		{
++			const bool update = _update || mHiddenLastFrame;
++			mHiddenLastFrame = false;
+ 
+-		for (auto& secondRenderItem : mSecondRenderItems)
+-			secondRenderItem->renderToTarget(_target, _update);
++			// сначала отрисовываем свое
++			for (auto& firstRenderItem : mFirstRenderItems)
++				firstRenderItem->renderToTarget(_target, update);
++
++			for (auto& secondRenderItem : mSecondRenderItems)
++				secondRenderItem->renderToTarget(_target, update);
++		}
++		else
++			mHiddenLastFrame = true;
+ 
+ 		// теперь отрисовываем дочерние узлы
+ 		for (auto& childItem : mChildItems)

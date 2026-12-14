@@ -1,0 +1,124 @@
+diff --git a/components/interpreter/miscopcodes.hpp b/components/interpreter/miscopcodes.hpp
+index 0579161..4e9e6ca 100644
+--- a/components/interpreter/miscopcodes.hpp
++++ b/components/interpreter/miscopcodes.hpp
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ #include "defines.hpp"
++#include "rgdstexts.hpp"
+ #include "opcodes.hpp"
+ #include "runtime.hpp"
+ 
+@@ -138,7 +139,7 @@ namespace Interpreter
+             // message
+             int index = runtime[0].mInteger;
+             runtime.pop();
+-            std::string_view message = runtime.getStringLiteral(index);
++            std::string_view message = rgdsControllerText(runtime.getStringLiteral(index));
+ 
+             // buttons
+             std::vector<std::string> buttons;
+diff --git a/components/interpreter/rgdstexts.cpp b/components/interpreter/rgdstexts.cpp
+new file mode 100644
+index 0000000..328a53f
+--- /dev/null
++++ b/components/interpreter/rgdstexts.cpp
+@@ -0,0 +1,77 @@
++#include "rgdstexts.hpp"
++
++#include <components/settings/values.hpp>
++
++#include <cstdint>
++
++namespace Interpreter
++{
++    namespace
++    {
++        // 64-bit FNV-1a of a message, as the game's scripts store it (before the ^Action...
++        // placeholders are filled in). Only the hashes are kept here, not the game's own text.
++        constexpr std::uint64_t fnv1a(std::string_view s)
++        {
++            std::uint64_t h = 0xcbf29ce484222325ull;
++            for (char c : s)
++            {
++                h ^= static_cast<unsigned char>(c);
++                h *= 0x100000001b3ull;
++            }
++            return h;
++        }
++
++        struct Replacement
++        {
++            std::uint64_t mHash;
++            std::size_t mLength; // a second check against hash collisions
++            std::string_view mText;
++        };
++
++        // The 12 character-creation tutorial messages (Seyda Neen census office and ship),
++        // in their order in the game, rewritten for the RG DS buttons and touch screen.
++        constexpr Replacement sTexts[] = {
++            { 0x4b00edef2e91f6a4ull, 139, "Use the left stick to walk. The X, B, Y and A buttons turn your view." },
++            { 0xae8f46846b579690ull, 123,
++                "To open the hatch, look up at it and press R1. R1 is also how you use objects and talk to "
++                "people in front of you." },
++            { 0xfa25c5003bfee993ull, 106,
++                "Your menus open with left on the D-pad, or by tapping the map on the bottom screen. They appear "
++                "on the bottom screen and work by touch. B closes them again." },
++            { 0x370bea6d5eec1cf1ull, 107,
++                "Look at the papers and press R1 to read them, then tap 'Take' to keep them." },
++            { 0x15678152d3aef6adull, 114,
++                "This menu also opens with left on the D-pad. Tap an item to hold it, then tap the place it "
++                "should go." },
++            { 0x2f631bdff5d4a736ull, 163,
++                "Face the Captain and press R1 to speak with him, then tap a topic to ask about it. Trying to "
++                "persuade him can backfire if your skills are low." },
++            { 0xa8555de517e27b85ull, 105,
++                "Time to practise fighting. Take the dagger from the table: look at it and press R1." },
++            { 0x88aa374377642ef8ull, 215,
++                "Up on the D-pad draws your weapon. Hold R2 and let go to strike: a longer hold hits harder but "
++                "costs more fatigue." },
++            { 0x534e0886c8c90621ull, 115,
++                "This menu also opens with left on the D-pad. Tap a spell or magic item to make it your Active "
++                "Magic." },
++            { 0x9549112a81e87f87ull, 71, "Down on the D-pad readies your Active Magic; R2 casts it." },
++            { 0xcb7645d94a446d84ull, 103,
++                "You can sleep in beds inside public buildings. Out in the wild, click the left stick (L3) to "
++                "rest." },
++            { 0x0eb741ccff794269ull, 176,
++                "Right on the D-pad opens your journal with everything you have been told. Arrille's Tradehouse, "
++                "up the road on the left, is a good first stop. From here on, the island is yours to explore." },
++        };
++    }
++
++    std::string_view rgdsControllerText(std::string_view message)
++    {
++        if (!Settings::gui().mControllerMenus)
++            return message;
++        const std::uint64_t hash = fnv1a(message);
++        for (const auto& r : sTexts)
++            if (r.mHash == hash && r.mLength == message.size())
++                return r.mText;
++        return message;
++    }
++}
+diff --git a/components/interpreter/rgdstexts.hpp b/components/interpreter/rgdstexts.hpp
+new file mode 100644
+index 0000000..21faac6
+--- /dev/null
++++ b/components/interpreter/rgdstexts.hpp
+@@ -0,0 +1,14 @@
++#ifndef OPENMW_COMPONENTS_INTERPRETER_RGDSTEXTS_H
++#define OPENMW_COMPONENTS_INTERPRETER_RGDSTEXTS_H
++
++#include <string_view>
++
++namespace Interpreter
++{
++    // RG DS: the character-creation tutorial messages, rewritten for the RG DS controls and
++    // touch screen (the port's default bindings, port/app/input_v3.xml). Returns the message
++    // unchanged when it is not one of them or controller menus are off.
++    std::string_view rgdsControllerText(std::string_view message);
++}
++
++#endif

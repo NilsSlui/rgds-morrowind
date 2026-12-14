@@ -1,0 +1,124 @@
+diff --git a/components/sceneutil/lightmanager.hpp b/components/sceneutil/lightmanager.hpp
+--- a/components/sceneutil/lightmanager.hpp
++++ b/components/sceneutil/lightmanager.hpp
+@@ -302,6 +302,17 @@
+         using LightStateSetMap = std::unordered_map<LightIdList, osg::ref_ptr<osg::StateSet>, HashLightIdList>;
+         LightStateSetMap mStateSetCache[2];
+ 
++        // rgds: per-object-uniform statesets shared by objects with the same light list and
++        // reused across frames (values refreshed in place once per frame), instead of a new
++        // StateSet + uniforms per lit object per frame.
++        struct PerObjectStateSet
++        {
++            osg::ref_ptr<osg::StateSet> mStateSet;
++            size_t mFrame = 0;
++            osg::Matrixf mView;
++        };
++        std::unordered_map<LightIdList, PerObjectStateSet, HashLightIdList> mPerObjectCache[2];
++
+         std::vector<osg::ref_ptr<osg::StateAttribute>> mDummies;
+ 
+         int mStartLight;
+diff --git a/components/sceneutil/lightmanager.cpp b/components/sceneutil/lightmanager.cpp
+--- a/components/sceneutil/lightmanager.cpp
++++ b/components/sceneutil/lightmanager.cpp
+@@ -354,7 +354,30 @@
+             osg::ref_ptr<osg::StateSet> stateset = new osg::StateSet;
+             osg::ref_ptr<osg::Uniform> data
+                 = mLightManager->generateLightBufferUniform(mLightManager->getSunlightBuffer(frameNum));
++
++            fill(*data, lightList, frameNum);
++
++            stateset->addUniform(data);
++            stateset->addUniform(new osg::Uniform("PointLightCount", static_cast<int>(lightList.size() + 1)));
++
++            return stateset;
++        }
++
++        // rgds: refresh a cached stateset made by generate() for the same light list
++        void update(osg::StateSet* stateset, const LightManager::LightList& lightList, size_t frameNum) override
++        {
++            osg::Uniform* data = stateset->getUniform("LightBuffer");
++            if (data == nullptr)
++                return;
++            const osg::Matrixf sun = mLightManager->getSunlightBuffer(frameNum);
++            osg::Matrixf old;
++            if (!data->getElement(0, old) || old != sun)
++                data->setElement(0, sun);
++            fill(*data, lightList, frameNum);
++        }
+ 
++        void fill(osg::Uniform& data, const LightManager::LightList& lightList, size_t frameNum)
++        {
+             for (size_t i = 0; i < lightList.size(); ++i)
+             {
+                 auto* light = lightList[i]->mLightSource->getLight(frameNum);
+@@ -366,13 +389,8 @@
+                 configureAttenuation(lightMat, light->getConstantAttenuation(), light->getLinearAttenuation(),
+                     light->getQuadraticAttenuation(), lightList[i]->mLightSource->getRadius());
+ 
+-                data->setElement(static_cast<unsigned int>(i + 1), lightMat);
++                data.setElement(static_cast<unsigned int>(i + 1), lightMat);
+             }
+-
+-            stateset->addUniform(data);
+-            stateset->addUniform(new osg::Uniform("PointLightCount", static_cast<int>(lightList.size() + 1)));
+-
+-            return stateset;
+         }
+     };
+ 
+@@ -755,6 +773,8 @@
+ 
+         for (auto& cache : mStateSetCache)
+             cache.clear();
++        for (auto& cache : mPerObjectCache)
++            cache.clear();
+     }
+ 
+     void LightManager::updateSettings(float lightBoundsMultiplier, float maximumLightDistance, float lightFadeStart)
+@@ -831,6 +851,8 @@
+         {
+             if (mStateSetCache[i].size() > 5000)
+                 mStateSetCache[i].clear();
++            if (mPerObjectCache[i].size() > 5000)
++                mPerObjectCache[i].clear();
+         }
+     }
+ 
+@@ -869,7 +891,34 @@
+         if (getLightingMethod() == LightingMethod::PerObjectUniform)
+         {
+             mStateSetGenerator->mViewMatrix = *viewMatrix;
+-            return mStateSetGenerator->generate(lightList, frameNum);
++            const osg::Matrixf view(*viewMatrix);
++
++            LightIdList ids;
++            ids.reserve(lightList.size());
++            for (const LightSourceViewBound* l : lightList)
++                ids.push_back(l->mLightSource->getId());
++
++            // double-buffered like mStateSetCache: a stateset from two frames ago is no longer drawn
++            auto& cache = mPerObjectCache[frameNum % 2];
++            auto found = cache.find(ids);
++            if (found == cache.end())
++            {
++                osg::ref_ptr<osg::StateSet> stateset = mStateSetGenerator->generate(lightList, frameNum);
++                cache.emplace(std::move(ids), PerObjectStateSet{ stateset, frameNum, view });
++                return stateset;
++            }
++            PerObjectStateSet& entry = found->second;
++            if (entry.mFrame == frameNum)
++            {
++                if (entry.mView == view)
++                    return entry.mStateSet;
++                // another camera in this frame: its own view-space positions
++                return mStateSetGenerator->generate(lightList, frameNum);
++            }
++            mStateSetGenerator->update(entry.mStateSet, lightList, frameNum);
++            entry.mFrame = frameNum;
++            entry.mView = view;
++            return entry.mStateSet;
+         }
+ 
+         // possible optimization: return a StateSet containing all requested lights plus some extra lights (if a

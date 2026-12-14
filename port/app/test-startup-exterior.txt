@@ -1,0 +1,11 @@
+Set CharGenState to -1
+StopScript "CharGen"
+StopScript "CharGenRace"
+StopScript "CharGenClass"
+StopScript "CharGenBirthsign"
+Set GameHour to 12
+ModRegion "West Gash Region" 100 0 0 0 0 0 0 0 0 0
+ModRegion "Bitter Coast Region" 100 0 0 0 0 0 0 0 0 0
+ChangeWeather "West Gash Region" 0
+ChangeWeather "Bitter Coast Region" 0
+coc "Seyda Neen"

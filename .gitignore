@@ -1,0 +1,9 @@
+# Game data: never part of this repository (Bethesda's copyright)
+game/
+
+# Build trees and vendored upstream sources (port/scripts/fetch-sources.sh)
+port/build/
+port/vendor/
+
+# macOS / stray files
+.DS_Store

@@ -1,0 +1,64 @@
+# Build the RG DS+ package and its source archives, and attach them to a
+# draft GitHub release. Runs when a version tag (v1.0.0, ...) is pushed, or
+# by hand from the Actions tab (then it only uploads the files as artifacts).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Native arm64: the device is aarch64, so no emulation is needed.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME}"; else v="dev-${GITHUB_SHA::7}"; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "NAME=morrowind-rgds-$v" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned upstream sources
+        run: ./port/scripts/fetch-sources.sh
+
+      - name: Build (container)
+        env:
+          OPENMW_JOBS: "4"
+        run: ./port/build.sh all
+
+      - name: Package
+        run: ./port/scripts/package.sh
+
+      - name: Source archives
+        run: ./port/scripts/release-sources.sh "$NAME"
+
+      - name: Checksums
+        working-directory: port/build/package
+        run: sha256sum "$NAME.zip" "$NAME-source.tar.xz" "$NAME-ubuntu-sources.tar" > SHA256SUMS
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            port/build/package/${{ env.NAME }}.zip
+            port/build/package/${{ env.NAME }}-source.tar.xz
+            port/build/package/${{ env.NAME }}-ubuntu-sources.tar
+            port/build/package/SHA256SUMS
+
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: port/build/package
+        run: |
+          gh release create "$VERSION" --draft --title "Morrowind for RG DS+ $VERSION" \
+            --notes "Unofficial OpenMW port for the Anbernic RG DS+. No game data included: you need your own copy of Morrowind GOTY (e.g. GOG). See INSTALL.txt in the zip. The source archives and SHA256SUMS are the complete corresponding source of this build." \
+            "$NAME.zip" "$NAME-source.tar.xz" "$NAME-ubuntu-sources.tar" SHA256SUMS

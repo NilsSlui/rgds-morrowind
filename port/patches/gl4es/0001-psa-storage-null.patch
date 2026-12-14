@@ -1,0 +1,18 @@
+diff --git a/src/gl/init.c b/src/gl/init.c
+index 12ff57ab..49bfd284 100644
+--- a/src/gl/init.c
++++ b/src/gl/init.c
+@@ -697,7 +697,12 @@ void initialize_gl4es() {
+ 
+ */
+ 
+-            strcpy(cwd, GetEnvVar("OPENMW_USER_FILE_STORAGE"));
++            const char* psa_storage = GetEnvVar("OPENMW_USER_FILE_STORAGE");
++            if (!psa_storage)
++                psa_storage = GetEnvVar("HOME");
++            if (!psa_storage)
++                psa_storage = "/tmp/openmw";
++            strcpy(cwd, psa_storage);
+ 
+             if(strlen(cwd)) {
+                 if(globals4es.nohighp)

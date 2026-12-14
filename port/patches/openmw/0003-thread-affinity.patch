@@ -1,0 +1,116 @@
+diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
+--- a/apps/openmw/engine.cpp
++++ b/apps/openmw/engine.cpp
+@@ -85,8 +85,101 @@
+ 
+ #include "profile.hpp"
+ 
++#ifdef __linux__
++#include <dirent.h>
++#include <sched.h>
++#include <cstdlib>
++#include <osg/GraphicsThread>
++
+ namespace
+ {
++    // rgds: OPENMW_AFFINITY="main;draw;rest", e.g. "2;3;0-1": pins the main (update/cull)
++    // thread and the OSG draw thread to their own cores and moves every other thread
++    // (physics, workers, audio, driver threads) to the rest. Both busy threads then stop
++    // competing with each other and with the workers on an in-order quad core.
++    bool parseCpuList(const std::string& text, cpu_set_t& set)
++    {
++        CPU_ZERO(&set);
++        bool any = false;
++        size_t pos = 0;
++        while (pos < text.size())
++        {
++            size_t end = text.find(',', pos);
++            if (end == std::string::npos)
++                end = text.size();
++            const std::string item = text.substr(pos, end - pos);
++            const size_t dash = item.find('-');
++            const int first = std::atoi(item.c_str());
++            const int last = dash == std::string::npos ? first : std::atoi(item.c_str() + dash + 1);
++            for (int cpu = first; cpu <= last && cpu < CPU_SETSIZE; ++cpu)
++            {
++                CPU_SET(cpu, &set);
++                any = true;
++            }
++            pos = end + 1;
++        }
++        return any;
++    }
++
++    class PinCurrentThreadOperation : public osg::GraphicsOperation
++    {
++    public:
++        explicit PinCurrentThreadOperation(const cpu_set_t& set)
++            : osg::GraphicsOperation("PinDrawThread", false)
++            , mSet(set)
++        {
++        }
++
++        void operator()(osg::GraphicsContext*) override
++        {
++            if (sched_setaffinity(0, sizeof(mSet), &mSet) != 0)
++                Log(Debug::Warning) << "OPENMW_AFFINITY: failed to pin the draw thread";
++        }
++
++    private:
++        cpu_set_t mSet;
++    };
++
++    void applyThreadAffinity(osgViewer::Viewer& viewer)
++    {
++        const char* env = std::getenv("OPENMW_AFFINITY");
++        if (env == nullptr || *env == '\0')
++            return;
++        const std::string spec(env);
++        const size_t a = spec.find(';');
++        const size_t b = a == std::string::npos ? std::string::npos : spec.find(';', a + 1);
++        cpu_set_t mainSet, drawSet, restSet;
++        if (b == std::string::npos || !parseCpuList(spec.substr(0, a), mainSet)
++            || !parseCpuList(spec.substr(a + 1, b - a - 1), drawSet) || !parseCpuList(spec.substr(b + 1), restSet))
++        {
++            Log(Debug::Warning) << "OPENMW_AFFINITY: expected \"main;draw;rest\", got \"" << spec << "\"";
++            return;
++        }
++        osg::GraphicsContext* gc = viewer.getCamera()->getGraphicsContext();
++        if (gc == nullptr || viewer.getThreadingModel() == osgViewer::ViewerBase::SingleThreaded)
++        {
++            Log(Debug::Warning) << "OPENMW_AFFINITY: no separate draw thread, ignored";
++            return;
++        }
++        if (DIR* dir = opendir("/proc/self/task"))
++        {
++            while (dirent* entry = readdir(dir))
++            {
++                const int tid = std::atoi(entry->d_name);
++                if (tid > 0)
++                    sched_setaffinity(tid, sizeof(restSet), &restSet);
++            }
++            closedir(dir);
++        }
++        sched_setaffinity(0, sizeof(mainSet), &mainSet);
++        gc->add(new PinCurrentThreadOperation(drawSet));
++        Log(Debug::Info) << "OPENMW_AFFINITY: main/draw/rest = " << spec;
++    }
++}
++#endif
++
++namespace
++{
+     void checkSDLError(int ret)
+     {
+         if (ret != 0)
+@@ -1039,6 +1132,10 @@
+         mWindowManager->executeInConsole(mStartupScript);
+     }
+ 
++#ifdef __linux__
++    applyThreadAffinity(*mViewer);
++#endif
++
+     // Start the main rendering loop
+     MWWorld::DateTimeManager& timeManager = *mWorld->getTimeManager();
+     Misc::FrameRateLimiter frameRateLimiter = Misc::makeFrameRateLimiter(mEnvironment.getFrameRateLimit());

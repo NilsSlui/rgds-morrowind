@@ -1,0 +1,15 @@
+diff --git a/apps/openmw/mwgui/loadingscreen.cpp b/apps/openmw/mwgui/loadingscreen.cpp
+index 107a677..36ef737 100644
+--- a/apps/openmw/mwgui/loadingscreen.cpp
++++ b/apps/openmw/mwgui/loadingscreen.cpp
+@@ -120,6 +120,10 @@ namespace MWGui
+ 
+         void operator()(osg::RenderInfo& renderInfo) const override
+         {
++            // rgds: copy once per loading screen. Without this check the callback, which stays
++            // installed on the main camera, copied the framebuffer (and rebuilt mipmaps) every frame.
++            if (!mOneshot)
++                return;
+             const osg::Viewport* viewPort = renderInfo.getCurrentCamera()->getViewport();
+             int w = static_cast<int>(viewPort->width());
+             int h = static_cast<int>(viewPort->height());

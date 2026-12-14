@@ -1,0 +1,29 @@
+diff --git a/components/nifosg/particle.cpp b/components/nifosg/particle.cpp
+index 585b758..f8bcde2 100644
+--- a/components/nifosg/particle.cpp
++++ b/components/nifosg/particle.cpp
+@@ -1,5 +1,7 @@
+ #include "particle.hpp"
+ 
++#include <cstdlib>
++
+ #include <limits>
+ #include <optional>
+ 
+@@ -107,6 +109,16 @@ namespace NifOsg
+         mNormalArray = new osg::Vec3Array(1);
+         mNormalArray->setBinding(osg::Array::BIND_OVERALL);
+         (*mNormalArray.get())[0] = osg::Vec3(0.3f, 0.3f, 0.3f);
++
++        // RG DS: don't simulate particle systems that are not being drawn (off-screen or
++        // hidden): their emitters, programs and particles were ~15% of the main thread in
++        // Vivec. A system resumes where it was once it is drawn again (no burst: the time
++        // step restarts). Copies keep the flag. OPENMW_PARTICLES_ALWAYS=1 turns this off.
++        static const bool sAlwaysUpdate = [] {
++            const char* e = std::getenv("OPENMW_PARTICLES_ALWAYS");
++            return e != nullptr && e[0] == '1';
++        }();
++        setFreezeOnCull(!sAlwaysUpdate);
+     }
+ 
+     ParticleSystem::ParticleSystem(const ParticleSystem& copy, const osg::CopyOp& copyop)

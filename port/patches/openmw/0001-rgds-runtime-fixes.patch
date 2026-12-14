@@ -1,0 +1,119 @@
+diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
+index 55b8a8f..564f8fa 100644
+--- a/apps/openmw/engine.cpp
++++ b/apps/openmw/engine.cpp
+@@ -189,6 +189,22 @@ void OMW::Engine::executeLocalScripts()
+ 
+ bool OMW::Engine::frame(unsigned frameNumber, float frametime)
+ {
++    static const bool fpsLog = std::getenv("OPENMW_FPS_LOG") != nullptr;
++    static std::chrono::steady_clock::time_point fpsStart = std::chrono::steady_clock::now();
++    static unsigned fpsFrames = 0;
++    if (fpsLog)
++    {
++        ++fpsFrames;
++        const auto now = std::chrono::steady_clock::now();
++        const auto elapsed = std::chrono::duration<float>(now - fpsStart).count();
++        if (elapsed >= 2.0f)
++        {
++            Log(Debug::Info) << "OpenMW FPS: " << (fpsFrames / elapsed);
++            fpsFrames = 0;
++            fpsStart = now;
++        }
++    }
++
+     const osg::Timer_t frameStart = mViewer->getStartTick();
+     const osg::Timer* const timer = osg::Timer::instance();
+     osg::Stats* const stats = mViewer->getViewerStats();
+diff --git a/apps/openmw/mwgui/charactercreation.cpp b/apps/openmw/mwgui/charactercreation.cpp
+index 42109a7..47cc457 100644
+--- a/apps/openmw/mwgui/charactercreation.cpp
++++ b/apps/openmw/mwgui/charactercreation.cpp
+@@ -6,6 +6,7 @@
+ #include <components/fallback/fallback.hpp>
+ #include <components/misc/resourcehelpers.hpp>
+ #include <components/misc/rng.hpp>
++#include <components/settings/values.hpp>
+ 
+ #include "../mwbase/environment.hpp"
+ #include "../mwbase/mechanicsmanager.hpp"
+@@ -163,6 +164,10 @@ namespace MWGui
+                     mNameDialog = std::make_unique<TextInputDialog>();
+                     mNameDialog->setTextLabel(
+                         MWBase::Environment::get().getWindowManager()->getGameSettingString("sName", "Name"));
++                    // Handheld/controller-only devices have no keyboard for
++                    // this dialog. Offer a usable default name.
++                    if (mPlayerName.empty() && Settings::gui().mControllerMenus)
++                        mPlayerName = "Player";
+                     mNameDialog->setTextInput(mPlayerName);
+                     mNameDialog->setNextButtonShow(mCreationStage >= CSE_NameChosen);
+                     mNameDialog->eventDone += MyGUI::newDelegate(this, &CharacterCreation::onNameDialogDone);
+diff --git a/apps/openmw/mwrender/postprocessor.cpp b/apps/openmw/mwrender/postprocessor.cpp
+index 1787163..246baf9 100644
+--- a/apps/openmw/mwrender/postprocessor.cpp
++++ b/apps/openmw/mwrender/postprocessor.cpp
+@@ -199,6 +199,14 @@ namespace MWRender
+         ext->glDisablei = nullptr;
+ #endif
+ 
++#ifdef OPENMW_GL4ES_MANUAL_INIT
++        // gl4es exposes glDisablei but has no glColorMaski, which the normals
++        // render-target path requires. Disable that path on this backend.
++        if (ext->glDisablei)
++            Log(Debug::Info) << "gl4es: disabling normals render target support";
++        ext->glDisablei = nullptr;
++#endif
++
+         if (ext->glDisablei)
+             mNormalsSupported = true;
+         else
+diff --git a/components/crashcatcher/crashcatcher.cpp b/components/crashcatcher/crashcatcher.cpp
+index e460f04..a79e483 100644
+--- a/components/crashcatcher/crashcatcher.cpp
++++ b/components/crashcatcher/crashcatcher.cpp
+@@ -6,6 +6,7 @@
+ #include <span>
+ 
+ #include <errno.h>
++#include <execinfo.h>
+ #include <limits.h>
+ #include <pthread.h>
+ #include <stdbool.h>
+@@ -305,6 +306,18 @@ static void crash_catcher(int signum, siginfo_t* siginfo, void* /*context*/)
+     }
+ 
+     safe_write(STDERR_FILENO, fatal_err, sizeof(fatal_err) - 1);
++
++    /* Firmware images (e.g. handhelds) usually have neither gdb nor lldb.
++       Emit a glibc backtrace directly so the crash log is still useful. */
++    {
++        static const char bt_header[] = "\nBacktrace:\n";
++        safe_write(STDERR_FILENO, bt_header, sizeof(bt_header) - 1);
++        void* frames[64];
++        const int frame_count = backtrace(frames, 64);
++        if (frame_count > 0)
++            backtrace_symbols_fd(frames, frame_count, STDERR_FILENO);
++    }
++
+     int fd[2];
+     if (pipe(fd) == -1)
+     {
+diff --git a/components/debug/debugdraw.cpp b/components/debug/debugdraw.cpp
+index 623d781..23834ec 100644
+--- a/components/debug/debugdraw.cpp
++++ b/components/debug/debugdraw.cpp
+@@ -317,8 +317,13 @@ namespace Debug
+         osg::GLExtensions* ext = osg::GLExtensions::Get(state->getContextID(), true);
+ 
+         const osg::StateSet* stateSet = getStateSet();
++        const osg::Program::PerContextProgram* lastProgram = state->getLastAppliedProgramObject();
++        // On GLES/gl4es the debug shader may fail to link. Do not dereference
++        // a missing program; the debug overlay is optional.
++        if (!stateSet || !lastProgram)
++            return;
+ 
+-        const osg::Program::PerContextProgram& pcp = *state->getLastAppliedProgramObject();
++        const osg::Program::PerContextProgram& pcp = *lastProgram;
+         auto transLocation = pcp.getUniformLocation(stateSet->getUniform("trans")->getNameID());
+         auto colLocation = pcp.getUniformLocation(stateSet->getUniform("color")->getNameID());
+         auto scaleLocation = pcp.getUniformLocation(stateSet->getUniform("scale")->getNameID());

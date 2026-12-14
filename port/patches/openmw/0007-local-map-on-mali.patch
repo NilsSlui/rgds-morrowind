@@ -1,0 +1,84 @@
+diff --git a/apps/openmw/mwrender/characterpreview.cpp b/apps/openmw/mwrender/characterpreview.cpp
+index 03ab08d..93a0cc2 100644
+--- a/apps/openmw/mwrender/characterpreview.cpp
++++ b/apps/openmw/mwrender/characterpreview.cpp
+@@ -249,9 +249,11 @@ namespace MWRender
+ 
+         // assign large value to effectively turn off fog
+         // shaders don't respect glDisable(GL_FOG)
++        // RG DS: mediump-safe values (max 65504, start != end), see localmap.cpp; with
++        // 10000000 the fog came out NaN on Mali and the character was drawn black.
+         osg::ref_ptr<osg::Fog> fog(new osg::Fog);
+-        fog->setStart(10000000);
+-        fog->setEnd(10000000);
++        fog->setStart(50000);
++        fog->setEnd(60000);
+         stateset->setAttributeAndModes(fog, osg::StateAttribute::OFF | osg::StateAttribute::OVERRIDE);
+ 
+         // TODO: Clean up this mess of loose uniforms that shaders depend on.
+diff --git a/apps/openmw/mwrender/localmap.cpp b/apps/openmw/mwrender/localmap.cpp
+index 39d0880..3b92a41 100644
+--- a/apps/openmw/mwrender/localmap.cpp
++++ b/apps/openmw/mwrender/localmap.cpp
+@@ -264,6 +264,12 @@ namespace MWRender
+         osg::BoundingSphere bound = mSceneRoot->getBound();
+         float zmin = bound.center().z() - bound.radius();
+         float zmax = bound.center().z() + bound.radius();
++        // RG DS: the scene bound (distant terrain) puts the camera hundreds of thousands of
++        // units up. Mali's mediump fragment shaders (max 65504) then overflow the view-space
++        // distance, the fog turns NaN and the objects come out black. Morrowind's terrain is
++        // between about -2200 and 19000, so keep the camera within a range that fits.
++        zmin = std::max(zmin, -10000.f);
++        zmax = std::min(zmax, 30000.f);
+ 
+         setupRenderToTexture(x, y, x * mMapWorldSize + mMapWorldSize / 2.f, y * mMapWorldSize + mMapWorldSize / 2.f,
+             osg::Vec3d(0, 1, 0), zmin, zmax);
+@@ -738,9 +744,12 @@ namespace MWRender
+ 
+         // assign large value to effectively turn off fog
+         // shaders don't respect glDisable(GL_FOG)
++        // RG DS: keep the values within mediump range (max 65504) and start != end; with
++        // 10000000 for both, Mali's fog factor came out as full fog and the map was black.
++        // The exterior map camera sees at most 40010 units (see requestExteriorMap).
+         osg::ref_ptr<osg::Fog> fog(new osg::Fog);
+-        fog->setStart(10000000);
+-        fog->setEnd(10000000);
++        fog->setStart(50000);
++        fog->setEnd(60000);
+         stateset->setAttributeAndModes(fog, osg::StateAttribute::OFF | osg::StateAttribute::OVERRIDE);
+ 
+         // turn of sky blending
+diff --git a/components/nifosg/fog.cpp b/components/nifosg/fog.cpp
+index 497193e..2b4d38f 100644
+--- a/components/nifosg/fog.cpp
++++ b/components/nifosg/fog.cpp
+@@ -22,7 +22,11 @@ namespace NifOsg
+         osg::Fog::apply(state);
+ #ifdef OSG_GL_FIXED_FUNCTION_AVAILABLE
+         float fov, aspect, near, far;
+-        state.getProjectionMatrix().getPerspective(fov, aspect, near, far);
++        // RG DS: only for perspective projections. For an orthographic one (the local map
++        // camera) getPerspective() fails and leaves near/far unset, which made the fog NaN
++        // and the objects black on the map.
++        if (!state.getProjectionMatrix().getPerspective(fov, aspect, near, far))
++            return;
+         glFogf(GL_FOG_START, near * mDepth + far * (1.f - mDepth));
+         glFogf(GL_FOG_END, far);
+ #endif
+diff --git a/components/nifosg/nifloader.cpp b/components/nifosg/nifloader.cpp
+index c3cb613..a3b2544 100644
+--- a/components/nifosg/nifloader.cpp
++++ b/components/nifosg/nifloader.cpp
+@@ -2607,9 +2607,10 @@ namespace NifOsg
+                     {
+                         osg::ref_ptr<osg::Fog> fog = new osg::Fog;
+                         // Shaders don't respect glDisable(GL_FOG)
++                        // RG DS: mediump-safe values (max 65504, start != end), see localmap.cpp
+                         fog->setMode(osg::Fog::LINEAR);
+-                        fog->setStart(10000000);
+-                        fog->setEnd(10000000);
++                        fog->setStart(40000);
++                        fog->setEnd(60000);
+                         fog = shareAttribute(fog);
+                         stateset->setAttributeAndModes(fog, osg::StateAttribute::OFF | osg::StateAttribute::OVERRIDE);
+                     }
