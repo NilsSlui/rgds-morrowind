@@ -91,7 +91,15 @@ if [ -x "$GAMEDIR/volkeys" ]; then
     volkeys_pid=$!
 fi
 
+# Touch panel: the menu leaves tpctrl at 1 when it starts an app, and then
+# touch fails in parts of the GUI (the Options window); 0 makes it work
+# everywhere. Restored on exit (rgds-desktop does the same).
+old_tp=$(cat /sys/class/anbernic_misc/tpctrl 2>/dev/null || true)
+echo "tpctrl=$old_tp"
+[ -n "$old_tp" ] && echo 0 > /sys/class/anbernic_misc/tpctrl 2>/dev/null
+
 cleanup() {
+    [ -n "$old_tp" ] && echo "$old_tp" > /sys/class/anbernic_misc/tpctrl 2>/dev/null
     [ -n "$volkeys_pid" ] && kill "$volkeys_pid" 2>/dev/null
     if [ "$zram_on" = 1 ]; then
         swapoff /dev/zram0 2>/dev/null

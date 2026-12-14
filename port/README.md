@@ -353,8 +353,10 @@ Next steps:
 - [x] Performance: off-screen particles paused (Vivec ~33 -> ~40 FPS).
 - [x] Bottom screen: local map (see Bottom screen).
 - [x] Bottom screen, step 2: in-game menus on the bottom screen with touch.
-- [ ] Check touch with the physical panel (tested with a virtual uinput
-      touchscreen, which Weston maps like the panel, to the top output).
+- [x] Check touch with the physical panel (2026-12-14). Started from the Apps
+      menu, the panel did not work in the Options window: the menu leaves
+      `/sys/class/anbernic_misc/tpctrl` at 1, which tests over SSH never see.
+      `Morrowind.sh` sets it to 0 and restores it on exit.
 - [x] Character creation and save/load (2026-12-14, scripted touch over SSH):
       the ship start, name (default "Player"), race, class (pick from list),
       birthsign and stat review menus work on the bottom screen by touch;
