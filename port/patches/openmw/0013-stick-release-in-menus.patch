@@ -1,0 +1,19 @@
+diff --git a/apps/openmw/mwinput/controllermanager.cpp b/apps/openmw/mwinput/controllermanager.cpp
+index d921376..f4df626 100644
+--- a/apps/openmw/mwinput/controllermanager.cpp
++++ b/apps/openmw/mwinput/controllermanager.cpp
+@@ -230,7 +230,14 @@ namespace MWInput
+         if (MWBase::Environment::get().getWindowManager()->isGuiMode())
+         {
+             if (gamepadToGuiControl(arg))
++            {
++                // RG DS: a stick let go while a menu or dialogue is open must still reach the
++                // bindings, or the movement axis keeps its last value (walking forward after
++                // the menu closes, until the stick moves again). At rest it moves nothing.
++                if (std::abs(arg.value) < 2000)
++                    mBindingsManager->controllerAxisMoved(deviceID, arg);
+                 return;
++            }
+         }
+         else if (mBindingsManager->actionIsActive(A_TogglePOV)
+             && (arg.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT || arg.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT))

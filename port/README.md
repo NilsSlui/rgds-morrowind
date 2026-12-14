@@ -225,7 +225,11 @@ up/down swipe, which scrolls the list, text or item grid under the finger (as
 mouse-wheel notches, one per 30 px) without selecting anything. On maps a drag
 still pans.
 
-Other RG DS conveniences (OpenMW `0010`, `0011`, `port/app/settings.cfg`):
+Other RG DS conveniences (OpenMW `0010`, `0011`, `0013`, `port/app/settings.cfg`):
+- The left stick let go inside a menu or dialogue reaches the movement
+  bindings (`0013`). Stock OpenMW gives stick events in menus only to the
+  menus, so walking into a dialogue and releasing the stick there kept the
+  player walking after it closed, until the stick moved again.
 - The character-creation tutorial messages are rewritten for the RG DS
   controls and touch (keyed on the scripts' own text, only with controller
   menus on; they name the port's default bindings).

@@ -99,7 +99,8 @@ echo "tpctrl=$old_tp"
 [ -n "$old_tp" ] && echo 0 > /sys/class/anbernic_misc/tpctrl 2>/dev/null
 
 cleanup() {
-    [ -n "$old_tp" ] && echo "$old_tp" > /sys/class/anbernic_misc/tpctrl 2>/dev/null
+    [ -n "$old_tp" ] && echo "$old_tp" > /sys/class/anbernic_misc/tpctrl 2>/dev/null &&
+        echo "tpctrl restored to $old_tp"
     [ -n "$volkeys_pid" ] && kill "$volkeys_pid" 2>/dev/null
     if [ "$zram_on" = 1 ]; then
         swapoff /dev/zram0 2>/dev/null
