@@ -76,8 +76,8 @@ index 0000000..328a53f
 +            { 0xa8555de517e27b85ull, 105,
 +                "Time to practise fighting. Take the dagger from the table: look at it and press R1." },
 +            { 0x88aa374377642ef8ull, 215,
-+                "Up on the D-pad draws your weapon. Hold R2 and let go to strike: a longer hold hits harder but "
-+                "costs more fatigue." },
++                "The dagger is now in your inventory, which opens with left on the D-pad. Up on the D-pad draws "
++                "your weapon. Hold R2 and let go to strike: a longer hold hits harder but costs more fatigue." },
 +            { 0x534e0886c8c90621ull, 115,
 +                "This menu also opens with left on the D-pad. Tap a spell or magic item to make it your Active "
 +                "Magic." },
