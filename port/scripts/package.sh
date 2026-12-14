@@ -73,7 +73,7 @@ Edition (Morrowind + Tribunal + Bloodmoon), for example from GOG.com.
    Morrowind.esm, Tribunal.esm and Bloodmoon.esm must be directly inside
    game/Data Files/. If they are missing, the app shows a message instead
    of starting.
-4. Start "Morrowind" from the Apps menu.
+4. Start "Morrowind" from the main menu: Apps > Apps > Morrowind.
 
 Your settings, controls, saves and screenshots are kept in Ports/morrowind
 (config/, userdata/); logs go to logs/. Updating: copy the new files over the

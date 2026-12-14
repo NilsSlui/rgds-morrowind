@@ -48,8 +48,8 @@ Tribunal + Bloodmoon), for example from [GOG](https://www.gog.com).
      files. On gog.com, under Account → Games → Morrowind, choose
      **Download offline backup game installers** (Windows) instead.
    - **Steam or CD:** copy `Data Files` from the install folder.
-4. Start **Morrowind** from the Apps menu. Without the game files, the app
-   shows a message explaining where they go.
+4. Start **Morrowind** from the main menu: **Apps → Apps → Morrowind**.
+   Without the game files, the app shows a message explaining where they go.
 
 Full instructions are in `INSTALL.txt` in the zip.
 
