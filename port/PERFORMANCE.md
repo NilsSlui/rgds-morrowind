@@ -1,11 +1,14 @@
 # Performance work: how to measure, what is known, where to look
 
 Working notes for whoever continues the performance work on the Morrowind
-(OpenMW 0.51) port for the RG DS+. Background on the device is in
-`RG_DS_PLUS.md` (not in git, next to this repository on the developer's Mac);
-earlier optimisation rounds are summarised in `port/README.md` > Performance.
-Everything below was measured on the device. Numbers are uncapped FPS unless
-stated (the game itself is capped at 30).
+(OpenMW 0.51) port for the RG DS+. Building, deploying and the device itself
+are described in `port/README.md`, which also summarises the earlier
+optimisation rounds (> Performance). Everything below was measured on an
+RG DS+. Numbers are uncapped FPS unless stated (the game itself is capped at
+30).
+
+The scripts reach the device over SSH as root; set `DEV=root@<device-address>`
+(otherwise they use a fixed address on a local network).
 
 ## The short version
 
@@ -88,9 +91,9 @@ as noise.
   **named `openmw`** plus `defaults.bin` and `openmw.cfg` next to it (OpenMW
   refuses to start without `defaults.bin` beside the binary):
   ```bash
-  ssh root@192.168.0.49 'mkdir -p /mnt/sdcard/Ports/morrowind/ab'
-  scp port/build/openmw/openmw root@192.168.0.49:/mnt/sdcard/Ports/morrowind/ab/
-  ssh root@192.168.0.49 'cd /mnt/sdcard/Ports/morrowind && cp defaults.bin openmw.cfg ab/'
+  ssh "$DEV" 'mkdir -p /mnt/sdcard/Ports/morrowind/ab'
+  scp port/build/openmw/openmw "$DEV:/mnt/sdcard/Ports/morrowind/ab/"
+  ssh "$DEV" 'cd /mnt/sdcard/Ports/morrowind && cp defaults.bin openmw.cfg ab/'
   BENCH_ENV='MW_BIN=./ab/openmw' port/scripts/bench.sh variant
   ```
   For a switchable experiment, guard the change with an environment variable
@@ -225,7 +228,7 @@ legacy`, `force shaders` (slower), `OSG_VERTEX_BUFFER_HINT=VBO`, larger
    `MechanicsManager::add` -> `World::getAnimation` un-paged them right after
    loading. Fixed in OpenMW `0014`, and `ObjectPaging` now batches the whole
    active grid per cell bucket (`0015`) instead of per tiny terrain leaf:
-   ramp 533 -> ~358 draws/frame, 27.8 -> 32.3 FPS. See "Overnight session".
+   ramp 533 -> ~358 draws/frame, 27.8 -> 32.3 FPS. See "Round 4".
 2. **Lanterns** (light objects, ~4 draws each) are never paged. The mesh could
    be merged while the light source stays a separate node; check for flicker
    controllers first.
@@ -244,7 +247,7 @@ legacy`, `force shaders` (slower), `OSG_VERTEX_BUFFER_HINT=VBO`, larger
    `draw_renderlist` at the top of the draw thread profile). Earlier rounds
    took the big items; what is left is spread thin.
 
-## Overnight session (2026-12-14 / 15)
+## Round 4 (December 2026)
 
 ### Where the time went
 
@@ -375,7 +378,7 @@ unchanged within noise.
 | An early Balmora run showed 48.9 FPS with batching vs 52.6 off | Repeated A/B/A later: baseline 47.4/50.4, final 53.4 FPS; the 48.9 was session drift | Rejected as drift, not regression |
 | Merging alpha-blended geometry in near paging chunks (from earlier notes) | ~500 draws, 28.2 FPS; no visible difference | Not used; active bucket 0.5 already uses the normal merge threshold |
 
-### Remaining leads (after this session)
+### Remaining leads (after round 4)
 
 - **Lanterns/lights**: 27 draws (11 lantern + 16 `Box01` glass panes) remain
   unmerged because `REC_LIGH` is not in `typeFilter`; their meshes could be
