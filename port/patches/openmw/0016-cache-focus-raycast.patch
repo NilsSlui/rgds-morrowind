@@ -1,0 +1,77 @@
+diff --git a/apps/openmw/mwworld/worldimp.cpp b/apps/openmw/mwworld/worldimp.cpp
+index 3020293..ad0843c 100644
+--- a/apps/openmw/mwworld/worldimp.cpp
++++ b/apps/openmw/mwworld/worldimp.cpp
+@@ -1676,10 +1676,53 @@ namespace MWWorld
+     {
+         try
+         {
++            // rgds: the crosshair raycast walks the whole scene graph every frame. While the
++            // camera is still (and not in a GUI, where the mouse position matters), cast it
++            // every second frame and reuse the result by RefNum (looked up again each frame:
++            // never keep a Ptr across frames). OPENMW_FOCUS_CACHE=0 disables this.
++            static const bool sFocusCache = [] {
++                const char* e = std::getenv("OPENMW_FOCUS_CACHE");
++                return e == nullptr || e[0] != '0';
++            }();
++            const MWRender::Camera* camera = mRendering->getCamera();
++            const bool inGuiMode = MWBase::Environment::get().getWindowManager()->isGuiMode();
++            static osg::Vec3d sPos;
++            static float sYaw = 0.f, sPitch = 0.f;
++            static bool sPoseValid = false;
++            static bool sSkipNext = false;
++            static bool sCachedEmpty = true;
++            static ESM::RefNum sCachedRef;
++            static osg::Vec2f sCachedScreenPos;
++            const bool moved = !sPoseValid || (camera->getPosition() - sPos).length2() > 1e-6
++                || std::abs(camera->getYaw() - sYaw) > 1e-6f || std::abs(camera->getPitch() - sPitch) > 1e-6f;
++            sPos = camera->getPosition();
++            sYaw = camera->getYaw();
++            sPitch = camera->getPitch();
++            sPoseValid = true;
++
++            if (sFocusCache && !inGuiMode && !moved && sSkipNext)
++            {
++                sSkipNext = false;
++                MWWorld::Ptr object;
++                if (!sCachedEmpty && sCachedRef.isSet())
++                {
++                    object = MWBase::Environment::get().getWorldModel()->getPtr(sCachedRef);
++                    if (!object.isEmpty()
++                        && (!object.getRefData().isEnabled() || object.getCellRef().getCount() <= 0))
++                        object = MWWorld::Ptr();
++                }
++                if (!object.isEmpty())
++                    MWBase::Environment::get().getWindowManager()->setFocusObjectScreenCoords(
++                        sCachedScreenPos.x(), sCachedScreenPos.y());
++                MWBase::Environment::get().getWindowManager()->setFocusObject(object);
++                return;
++            }
++
+             // inform the GUI about focused object
+             MWWorld::Ptr object = getFocusObject();
+ 
+             // retrieve the object's top point's screen position so we know where to place the floating label
++            osg::Vec2f screenPos;
+             if (!object.isEmpty())
+             {
+                 osg::BoundingBox bb = mPhysics->getBoundingBox(object);
+@@ -1690,10 +1733,16 @@ namespace MWWorld
+                     object.getRefData().getBaseNode()->accept(computeBoundsVisitor);
+                     bb = computeBoundsVisitor.getBoundingBox();
+                 }
+-                const osg::Vec2f pos = mRendering->getScreenCoords(bb);
+-                MWBase::Environment::get().getWindowManager()->setFocusObjectScreenCoords(pos.x(), pos.y());
++                screenPos = mRendering->getScreenCoords(bb);
++                MWBase::Environment::get().getWindowManager()->setFocusObjectScreenCoords(screenPos.x(), screenPos.y());
+             }
+ 
++            sCachedEmpty = object.isEmpty();
++            sCachedRef = object.isEmpty() ? ESM::RefNum() : object.getCellRef().getRefNum();
++            sCachedScreenPos = screenPos;
++            // an object without a content file RefNum cannot be looked up again next frame
++            sSkipNext = sFocusCache && !inGuiMode && (sCachedEmpty || sCachedRef.isSet());
++
+             MWBase::Environment::get().getWindowManager()->setFocusObject(object);
+         }
+         catch (std::exception& e)
