@@ -1,0 +1,54 @@
+diff --git a/apps/openmw/mwworld/scene.cpp b/apps/openmw/mwworld/scene.cpp
+index 4525d9f..731edbc 100644
+--- a/apps/openmw/mwworld/scene.cpp
++++ b/apps/openmw/mwworld/scene.cpp
+@@ -7,6 +7,7 @@
+ #include <BulletCollision/CollisionDispatch/btCollisionObject.h>
+ 
+ #include <components/debug/debuglog.hpp>
++#include <cstdlib>
+ #include <components/detournavigator/agentbounds.hpp>
+ #include <components/detournavigator/debug.hpp>
+ #include <components/detournavigator/heightfieldshape.hpp>
+@@ -120,6 +121,19 @@ namespace
+     // TODO: find a more clever way to make paging exclusion more reliable?
+     static osg::ref_ptr<SceneUtil::PositionAttitudeTransform> pagedNode = new SceneUtil::PositionAttitudeTransform;
+ 
++    // rgds: objects merged into object paging chunks have no scene node of their own, so they
++    // cannot have a mechanics animation yet. Creating one un-pages them immediately (doors,
++    // herbs, containers, activators), undoing the merge. Defer it until they are actually
++    // un-paged on demand (opened, harvested, moved, animated...).
++    static bool deferMechanicsForPagedObjects()
++    {
++        static const bool enabled = [] {
++            const char* e = std::getenv("OPENMW_PAGED_DEFER_MECHANICS");
++            return e == nullptr || e[0] != '0';
++        }();
++        return enabled;
++    }
++
+     void addObject(const MWWorld::Ptr& ptr, const MWWorld::World& world, const std::vector<ESM::RefNum>& pagedRefs,
+         MWPhysics::PhysicsSystem& physics, MWRender::RenderingManager& rendering)
+     {
+@@ -147,7 +161,11 @@ namespace
+         setNodeRotation(ptr, rendering, rotation);
+ 
+         if (ptr.getClass().useAnim())
+-            MWBase::Environment::get().getMechanicsManager()->add(ptr);
++        {
++            const bool paged = ptr.getRefData().getBaseNode() == pagedNode.get();
++            if (!paged || !deferMechanicsForPagedObjects())
++                MWBase::Environment::get().getMechanicsManager()->add(ptr);
++        }
+ 
+         if (ptr.getClass().isActor())
+             rendering.addWaterRippleEmitter(ptr);
+@@ -342,6 +360,8 @@ namespace MWWorld
+                 return;
+             ptr.getClass().insertObjectRendering(ptr, getModel(ptr), mRendering);
+             setNodeRotation(ptr, mRendering, makeNodeRotation(ptr, RotationOrder::direct));
++            if (deferMechanicsForPagedObjects() && ptr.getClass().useAnim())
++                MWBase::Environment::get().getMechanicsManager()->add(ptr);
+             reloadTerrain();
+         }
+     }
