@@ -1,0 +1,382 @@
+diff --git a/apps/openmw/mwrender/objectpaging.cpp b/apps/openmw/mwrender/objectpaging.cpp
+index 63d659d..9467117 100644
+--- a/apps/openmw/mwrender/objectpaging.cpp
++++ b/apps/openmw/mwrender/objectpaging.cpp
+@@ -1,8 +1,10 @@
+ #include "objectpaging.hpp"
+ 
++#include <cmath>
+ #include <unordered_map>
+ #include <vector>
+ 
++#include <osg/Group>
+ #include <osg/LOD>
+ #include <osg/Material>
+ #include <osg/MatrixTransform>
+@@ -120,6 +122,11 @@ namespace MWRender
+     osg::ref_ptr<osg::Node> ObjectPaging::getChunk(float size, const osg::Vec2f& center, unsigned char /*lod*/,
+         unsigned int lodFlags, bool activeGrid, const osg::Vec3f& viewPoint, bool compile)
+     {
++        if (activeGrid && mActiveBatchEnabled)
++        {
++            mLastViewPoint = viewPoint;
++            return nullptr;
++        }
+         if (activeGrid && !mActiveGrid)
+             return nullptr;
+ 
+@@ -501,7 +508,7 @@ namespace MWRender
+         };
+     }
+ 
+-    ObjectPaging::ObjectPaging(Resource::SceneManager* sceneManager, ESM::RefId worldspace)
++    ObjectPaging::ObjectPaging(Resource::SceneManager* sceneManager, ESM::RefId worldspace, osg::Group* activeRoot)
+         : GenericResourceManager<ChunkId>(nullptr, Settings::cells().mCacheExpiryDelay)
+         , Terrain::QuadTreeWorld::ChunkManager(worldspace)
+         , mSceneManager(sceneManager)
+@@ -511,8 +518,30 @@ namespace MWRender
+         , mMinSize(Settings::terrain().mObjectPagingMinSize)
+         , mMinSizeMergeFactor(Settings::terrain().mObjectPagingMinSizeMergeFactor)
+         , mMinSizeCostMultiplier(Settings::terrain().mObjectPagingMinSizeCostMultiplier)
++        , mActiveBatchEnabled(false)
++        , mActiveBucketSize(0.5f)
++        , mActiveRoot(activeRoot)
++        , mActiveBucketGrid(-999999, -999999, -999999, -999999)
+         , mRefTrackerLocked(false)
+     {
++        // rgds: batch active-grid paged objects into fixed-size buckets (default half a cell)
++        // instead of small terrain-LOD chunks. OPENMW_PAGING_BATCH=<fraction> sets the bucket
++        // size in cells, 0 disables.
++        const char* env = std::getenv("OPENMW_PAGING_BATCH");
++        const float size = env ? std::atof(env) : 0.5f;
++        if (activeRoot != nullptr && size > 0.f && size <= 1.f)
++        {
++            mActiveBatchEnabled = true;
++            mActiveBucketSize = size;
++        }
++    }
++
++    ObjectPaging::~ObjectPaging()
++    {
++        if (mActiveRoot)
++            for (auto& kv : mActiveBuckets)
++                if (kv.second.mNode && kv.second.mNode->getNumParents())
++                    mActiveRoot->removeChild(kv.second.mNode);
+     }
+ 
+     namespace
+@@ -1043,6 +1072,111 @@ namespace MWRender
+         };
+     }
+ 
++    void ObjectPaging::updateActiveBuckets(const osg::Vec4i& activeGrid)
++    {
++        if (!mActiveBatchEnabled || !mActiveRoot)
++            return;
++        if (activeGrid != mActiveBucketGrid)
++        {
++            for (auto& kv : mActiveBuckets)
++                if (kv.second.mNode && kv.second.mNode->getNumParents())
++                    mActiveRoot->removeChild(kv.second.mNode);
++            mActiveBuckets.clear();
++            mActiveDirty.clear();
++            mActiveBucketGrid = activeGrid;
++        }
++        const float inv = 1.f / mActiveBucketSize;
++        const int b0x = static_cast<int>(std::floor(activeGrid.x() * inv + 1e-4f));
++        const int b1x = static_cast<int>(std::ceil(activeGrid.z() * inv - 1e-4f));
++        const int b0y = static_cast<int>(std::floor(activeGrid.y() * inv + 1e-4f));
++        const int b1y = static_cast<int>(std::ceil(activeGrid.w() * inv - 1e-4f));
++        for (auto it = mActiveBuckets.begin(); it != mActiveBuckets.end();)
++        {
++            const auto [bx, by] = it->first;
++            if (bx < b0x || bx >= b1x || by < b0y || by >= b1y)
++            {
++                if (it->second.mNode && it->second.mNode->getNumParents())
++                    mActiveRoot->removeChild(it->second.mNode);
++                it = mActiveBuckets.erase(it);
++            }
++            else
++                ++it;
++        }
++        for (auto it = mActiveDirty.begin(); it != mActiveDirty.end();)
++        {
++            const auto [bx, by] = *it;
++            if (bx < b0x || bx >= b1x || by < b0y || by >= b1y)
++                it = mActiveDirty.erase(it);
++            else
++                ++it;
++        }
++        // make sure every bucket in the active grid exists
++        for (int bx = b0x; bx < b1x; ++bx)
++            for (int by = b0y; by < b1y; ++by)
++                if (!mActiveBuckets.count({ bx, by }))
++                    mActiveDirty.insert({ bx, by });
++        rebuildDirtyBuckets();
++    }
++
++    void ObjectPaging::rebuildDirtyBuckets()
++    {
++        if (!mActiveBatchEnabled || !mActiveRoot || mActiveDirty.empty())
++            return;
++        const float cellSize = static_cast<float>(getCellSize(mWorldspace));
++        std::set<std::pair<int, int>> dirty;
++        dirty.swap(mActiveDirty);
++        for (const auto& key : dirty)
++        {
++            const int bx = key.first;
++            const int by = key.second;
++            auto found = mActiveBuckets.find(key);
++            if (found != mActiveBuckets.end())
++            {
++                if (found->second.mNode && found->second.mNode->getNumParents())
++                    mActiveRoot->removeChild(found->second.mNode);
++                mActiveBuckets.erase(found);
++            }
++            const osg::Vec2f center((bx + 0.5f) * mActiveBucketSize, (by + 0.5f) * mActiveBucketSize);
++            osg::ref_ptr<osg::Node> chunk
++                = createChunk(mActiveBucketSize, center, true, mLastViewPoint, false, 0);
++            if (!chunk)
++                continue;
++            ActiveBucket bucket;
++            osg::UserDataContainer* udc = chunk->getUserDataContainer();
++            if (udc && udc->getNumUserObjects())
++                if (RefnumSet* refnums = dynamic_cast<RefnumSet*>(udc->getUserObject(0)))
++                    bucket.mRefnums = refnums->mRefnums;
++            if (bucket.mRefnums.empty())
++                continue;
++            osg::ref_ptr<SceneUtil::PositionAttitudeTransform> pat = new SceneUtil::PositionAttitudeTransform;
++            pat->setName("Active Paged Bucket");
++            pat->setPosition(osg::Vec3f(center.x() * cellSize, center.y() * cellSize, 0.f));
++            pat->addChild(chunk);
++            mActiveRoot->addChild(pat);
++            bucket.mNode = pat;
++            mActiveBuckets.emplace(key, std::move(bucket));
++        }
++    }
++
++    bool ObjectPaging::invalidateActiveBucket(const osg::Vec3f& pos)
++    {
++        if (!mActiveBatchEnabled || !mActiveRoot || mRefTrackerLocked)
++            return false;
++        const float unit = static_cast<float>(getCellSize(mWorldspace)) * mActiveBucketSize;
++        const int bx = static_cast<int>(std::floor(pos.x() / unit));
++        const int by = static_cast<int>(std::floor(pos.y() / unit));
++        const auto key = std::make_pair(bx, by);
++        auto found = mActiveBuckets.find(key);
++        if (found == mActiveBuckets.end())
++            return false;
++        if (found->second.mNode && found->second.mNode->getNumParents())
++            mActiveRoot->removeChild(found->second.mNode);
++        mActiveBuckets.erase(found);
++        mActiveDirty.insert(key);
++        rebuildDirtyBuckets();
++        return true;
++    }
++
+     bool ObjectPaging::enableObject(
+         int type, ESM::RefNum refnum, const osg::Vec3f& pos, const osg::Vec2i& cell, bool enabled)
+     {
+@@ -1065,6 +1199,8 @@ namespace MWRender
+             return false;
+         for (const ChunkId& chunk : ccf.getCollected())
+             mCache->removeFromObjectCache(chunk);
++        if (mActiveBatchEnabled)
++            invalidateActiveBucket(pos);
+         return true;
+     }
+ 
+@@ -1083,15 +1219,29 @@ namespace MWRender
+ 
+         CollectIntersecting ccf(true, pos, cell, mWorldspace);
+         mCache->call(ccf);
+-        if (ccf.getCollected().empty())
+-            return false;
+-        for (const ChunkId& chunk : ccf.getCollected())
+-            mCache->removeFromObjectCache(chunk);
+-        return true;
++        bool removed = false;
++        if (!ccf.getCollected().empty())
++        {
++            for (const ChunkId& chunk : ccf.getCollected())
++                mCache->removeFromObjectCache(chunk);
++            removed = true;
++        }
++        if (mActiveBatchEnabled && invalidateActiveBucket(pos))
++            removed = true;
++        return removed;
+     }
+ 
+     void ObjectPaging::clear()
+     {
++        if (mActiveRoot)
++        {
++            for (auto& kv : mActiveBuckets)
++                if (kv.second.mNode && kv.second.mNode->getNumParents())
++                    mActiveRoot->removeChild(kv.second.mNode);
++            mActiveBuckets.clear();
++            mActiveDirty.clear();
++            mActiveBucketGrid = osg::Vec4i(-999999, -999999, -999999, -999999);
++        }
+         std::lock_guard<std::mutex> lock(mRefTrackerMutex);
+         mRefTrackerNew.mDisabled.clear();
+         mRefTrackerNew.mBlacklist.clear();
+@@ -1111,6 +1261,15 @@ namespace MWRender
+                 mRefTracker = mRefTrackerNew;
+         }
+         mCache->clear();
++        if (mActiveRoot)
++        {
++            for (auto& kv : mActiveBuckets)
++                if (kv.second.mNode && kv.second.mNode->getNumParents())
++                    mActiveRoot->removeChild(kv.second.mNode);
++            mActiveBuckets.clear();
++            mActiveDirty.clear();
++            mActiveBucketGrid = osg::Vec4i(-999999, -999999, -999999, -999999);
++        }
+         return true;
+     }
+ 
+@@ -1148,9 +1307,18 @@ namespace MWRender
+ 
+     void ObjectPaging::getPagedRefnums(const osg::Vec4i& activeGrid, std::vector<ESM::RefNum>& out)
+     {
+-        GetRefnumsFunctor grf(out);
+-        grf.mActiveGrid = activeGrid;
+-        mCache->call(grf);
++        if (mActiveBatchEnabled && mActiveRoot)
++        {
++            updateActiveBuckets(activeGrid);
++            for (const auto& kv : mActiveBuckets)
++                out.insert(out.end(), kv.second.mRefnums.begin(), kv.second.mRefnums.end());
++        }
++        else
++        {
++            GetRefnumsFunctor grf(out);
++            grf.mActiveGrid = activeGrid;
++            mCache->call(grf);
++        }
+         std::sort(out.begin(), out.end());
+         out.erase(std::unique(out.begin(), out.end()), out.end());
+     }
+diff --git a/apps/openmw/mwrender/objectpaging.hpp b/apps/openmw/mwrender/objectpaging.hpp
+index 6359aa9..d5669e7 100644
+--- a/apps/openmw/mwrender/objectpaging.hpp
++++ b/apps/openmw/mwrender/objectpaging.hpp
+@@ -5,7 +5,11 @@
+ #include <components/resource/resourcemanager.hpp>
+ #include <components/terrain/quadtreeworld.hpp>
+ 
++#include <map>
+ #include <mutex>
++#include <set>
++#include <utility>
++#include <vector>
+ 
+ namespace Resource
+ {
+@@ -20,8 +24,8 @@ namespace MWRender
+     class ObjectPaging : public Resource::GenericResourceManager<ChunkId>, public Terrain::QuadTreeWorld::ChunkManager
+     {
+     public:
+-        ObjectPaging(Resource::SceneManager* sceneManager, ESM::RefId worldspace);
+-        ~ObjectPaging() = default;
++        ObjectPaging(Resource::SceneManager* sceneManager, ESM::RefId worldspace, osg::Group* activeRoot = nullptr);
++        ~ObjectPaging();
+ 
+         osg::ref_ptr<osg::Node> getChunk(float size, const osg::Vec2f& center, unsigned char lod, unsigned int lodFlags,
+             bool activeGrid, const osg::Vec3f& viewPoint, bool compile) override;
+@@ -56,6 +60,24 @@ namespace MWRender
+         float mMinSizeMergeFactor;
+         float mMinSizeCostMultiplier;
+ 
++        // rgds: batch paged objects of the active grid into fixed-size buckets owned by
++        // ObjectPaging instead of using the terrain quadtree's tiny near chunks.
++        bool mActiveBatchEnabled;
++        float mActiveBucketSize;
++        osg::ref_ptr<osg::Group> mActiveRoot;
++        struct ActiveBucket
++        {
++            osg::ref_ptr<osg::Node> mNode;
++            std::vector<ESM::RefNum> mRefnums;
++        };
++        std::map<std::pair<int, int>, ActiveBucket> mActiveBuckets;
++        std::set<std::pair<int, int>> mActiveDirty;
++        osg::Vec4i mActiveBucketGrid;
++        osg::Vec3f mLastViewPoint;
++        void updateActiveBuckets(const osg::Vec4i& activeGrid);
++        void rebuildDirtyBuckets();
++        bool invalidateActiveBucket(const osg::Vec3f& pos);
++
+         std::mutex mRefTrackerMutex;
+         struct RefTracker
+         {
+diff --git a/apps/openmw/mwrender/renderingmanager.cpp b/apps/openmw/mwrender/renderingmanager.cpp
+index 1bd2c76..f736022 100644
+--- a/apps/openmw/mwrender/renderingmanager.cpp
++++ b/apps/openmw/mwrender/renderingmanager.cpp
+@@ -1237,8 +1237,8 @@ namespace MWRender
+                 lodFactor, vertexLodMod, maxCompGeometrySize, debugChunks, worldspace, expiryDelay);
+             if (Settings::terrain().mObjectPaging)
+             {
+-                newChunkMgr.mObjectPaging
+-                    = std::make_unique<ObjectPaging>(mResourceSystem->getSceneManager(), worldspace);
++                newChunkMgr.mObjectPaging = std::make_unique<ObjectPaging>(
++                    mResourceSystem->getSceneManager(), worldspace, quadTreeWorld->getExtraRoot());
+                 quadTreeWorld->addChunkManager(newChunkMgr.mObjectPaging.get());
+                 mResourceSystem->addResourceManager(newChunkMgr.mObjectPaging.get());
+             }
+diff --git a/components/terrain/quadtreeworld.cpp b/components/terrain/quadtreeworld.cpp
+index 8a91941..d7a03d5 100644
+--- a/components/terrain/quadtreeworld.cpp
++++ b/components/terrain/quadtreeworld.cpp
+@@ -293,6 +293,9 @@ namespace Terrain
+         , mMinSize(ESM::isEsm4Ext(worldspace) ? 1 / 2.f : 1 / 8.f)
+         , mDebugTerrainChunks(debugChunks)
+     {
++        mExtraRoot = new osg::Group;
++        mExtraRoot->setName("Active Paging Root");
++        mExtraRoot->setNodeMask(~0u);
+         mChunkManager->setCompositeMapSize(compMapResolution);
+         mChunkManager->setCompositeMapLevel(
+             ESM::isEsm4Ext(worldspace) ? compMapLevel * 2 /*because cells are twice smaller*/ : compMapLevel);
+@@ -533,9 +536,16 @@ namespace Terrain
+ 
+             if (!mRootNode->getNumParents())
+                 mTerrainRoot->addChild(mRootNode);
++            if (!mExtraRoot->getNumParents())
++                mTerrainRoot->addChild(mExtraRoot);
++        }
++        else
++        {
++            if (mRootNode && mRootNode->getNumParents())
++                mTerrainRoot->removeChild(mRootNode);
++            if (mExtraRoot && mExtraRoot->getNumParents())
++                mTerrainRoot->removeChild(mExtraRoot);
+         }
+-        else if (mRootNode)
+-            mTerrainRoot->removeChild(mRootNode);
+     }
+ 
+     View* QuadTreeWorld::createView()
+diff --git a/components/terrain/quadtreeworld.hpp b/components/terrain/quadtreeworld.hpp
+index 56962a5..96576d0 100644
+--- a/components/terrain/quadtreeworld.hpp
++++ b/components/terrain/quadtreeworld.hpp
+@@ -87,12 +87,16 @@ namespace Terrain
+         };
+         void addChunkManager(ChunkManager*);
+ 
++        /// rgds: group for active-grid object batches (managed by ObjectPaging)
++        osg::Group* getExtraRoot() const { return mExtraRoot.get(); }
++
+     private:
+         void ensureQuadTreeBuilt();
+         void loadRenderingNode(
+             ViewDataEntry& entry, ViewData* vd, float cellWorldSize, const osg::Vec4i& gridbounds, bool compile);
+ 
+         osg::ref_ptr<RootNode> mRootNode;
++        osg::ref_ptr<osg::Group> mExtraRoot;
+ 
+         osg::ref_ptr<ViewDataMap> mViewDataMap;
+ 
