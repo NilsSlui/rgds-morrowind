@@ -255,9 +255,13 @@ creates a virtual touchscreen, mouse and keyboard and reads `tap X Y`,
 `port/scripts/gui-session.sh NAME 'commands'` starts a game (`STARTUP=title`:
 the title screen; `STARTUP=none`: a real new game) and runs them,
 `shot` captures both screens to `port/build/bench/NAME/`. Right click opens
-the menus, `key 36` (J) the journal.
+the menus, `key 36` (J) the journal. Functional checks over SSH (activation,
+saving) and their pitfalls are in `port/PERFORMANCE.md`.
 
 ## Performance
+
+How to benchmark, what one frame contains, experiments with their results and
+the open leads: `port/PERFORMANCE.md`.
 
 Measured with `port/scripts/bench.sh` (uncapped, view distance 5000, fixed spot,
 clear weather at noon), original build vs. current build in the same session:
@@ -351,6 +355,13 @@ bark, lilypads, signposts, plus ~64 terrain layer passes) sit at ~97%. Raising
 objects). Not done because it would change behaviour or visuals: throttling
 the focus raycast, fewer terrain layers / composite maps closer in, smaller
 view distance, coarser small-feature culling.
+
+Round 4 (2026-12-15, details in `port/PERFORMANCE.md`): active-grid object
+paging buckets (OpenMW `0015`), no eager mechanics animation for paged objects
+(`0014`), crosshair raycast cache (`0016`). Same-session A/B/A: ramp view
+27.8 -> 32.3 FPS (+16.3%), Seyda Neen 43.9 -> 47.7 (+8.6%), Balmora
+48.9 -> 53.4 (+9.2%), Vivec 40.2 -> 44.9 (+11.7%), at ~358 draws/frame on the
+ramp (from ~531) and no visual changes.
 
 Next steps:
 

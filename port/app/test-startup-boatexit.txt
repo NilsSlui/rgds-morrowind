@@ -1,0 +1,15 @@
+# Test-only startup console script: the deck of the prison ship in Seyda Neen,
+# where the player comes out of the hatch, facing the ramp and the town (the
+# heaviest view measured so far, see port/PERFORMANCE.md). Noon, clear.
+Set CharGenState to -1
+StopScript "CharGen"
+StopScript "CharGenRace"
+StopScript "CharGenClass"
+StopScript "CharGenBirthsign"
+Set GameHour to 12
+ModRegion "West Gash Region" 100 0 0 0 0 0 0 0 0 0
+ModRegion "Bitter Coast Region" 100 0 0 0 0 0 0 0 0 0
+ChangeWeather "West Gash Region" 0
+ChangeWeather "Bitter Coast Region" 0
+coc "Seyda Neen"
+Player->Position -8482 -73627 320 316
